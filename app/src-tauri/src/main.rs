@@ -879,7 +879,14 @@ fn handle_browser_download(app: &AppHandle, event: DownloadEvent<'_>) -> bool {
                 .file_name()
                 .and_then(|name| name.to_str())
                 .map(str::to_string)
-                .filter(|name| plausible_filename(name));
+                .filter(|name| plausible_filename(name))
+                .filter(|name| {
+                    // If the browser's name is just the URL slug, let the engine
+                    // probe Content-Disposition (or infer an extension) instead.
+                    dm_engine::util::filename_from_url(&url)
+                        .map(|from_url| !from_url.eq_ignore_ascii_case(name))
+                        .unwrap_or(true)
+                });
             let app = app.clone();
             let url = url.to_string();
             tauri::async_runtime::spawn(async move {

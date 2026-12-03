@@ -30,7 +30,7 @@ async function getSettings() {
 }
 
 /** Extract a usable server-provided name from a downloads API item. */
-function suggestedName(item) {
+function suggestedName(item, url) {
   const raw = item && item.filename;
   if (!raw) return undefined;
   // The API may expose an absolute path; keep only the final segment.
@@ -39,6 +39,17 @@ function suggestedName(item) {
   if (/\.(crdownload|part|tmp|download)$/i.test(base)) return undefined;
   // Require a real extension so the app engine can still probe for a better name.
   if (!/\.[a-z0-9]{1,12}$/i.test(base)) return undefined;
+
+  // If the browser only echoed the URL slug, let the app probe the server's
+  // Content-Disposition (which may be a much nicer name) and infer extensions.
+  let fromUrl = "";
+  try {
+    const path = new URL(url).pathname;
+    fromUrl = decodeURIComponent(path.split("/").pop() || "");
+  } catch {
+    /* relative or unusual URL */
+  }
+  if (fromUrl && fromUrl.toLowerCase() === base.toLowerCase()) return undefined;
   return base;
 }
 
@@ -133,7 +144,7 @@ api.downloads.onCreated.addListener(async (item) => {
     /* ignore */
   }
 
-  sendToApp(url, suggestedName(item))
+  sendToApp(url, suggestedName(item, url))
     .then(() => flashBadge(true))
     .catch(() => flashBadge(false));
 });

@@ -74,8 +74,13 @@ The extension's permission set includes `http://127.0.0.1/*` so it can `POST` JS
 `/add`:
 
 ```json
-{ "url": "https://example.com/file.iso" }
+{ "url": "https://example.com/file.iso", "filename": "file.iso" }
 ```
+
+`filename` is optional. When the browser reports a name derived from the
+server's `Content-Disposition` (or a page's `download` attribute), the extension
+forwards it so the saved file keeps that name. If the name is only the URL slug,
+it is omitted and the app probes the server itself.
 
 The desktop app serves this on a loopback-only HTTP server with permissive CORS,
 so the same code path works in Chromium and Firefox without native messaging.
