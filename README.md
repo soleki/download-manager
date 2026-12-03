@@ -90,8 +90,19 @@ cargo run -p download-manager
 
 The debug binary is at `target/debug/download-manager.exe`. Downloads are saved
 to `%USERPROFILE%\Downloads\Download Manager` on Windows (the platform download
-folder on macOS/Linux). The app also opens a loopback bridge on
-`127.0.0.1:6801` for the browser extension.
+folder on macOS/Linux). HTTP(S), `.torrent` URLs, and magnet links all work.
+
+The app also opens a loopback bridge on `127.0.0.1:6801` for the browser
+extension:
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /health` | Liveness check, returns `ok`. |
+| `GET /jobs` | Snapshot of the current queue (debugging/tooling). |
+| `POST /add` | Add a download: `{ "url": "...", "connections": 8 }`. |
+
+Mutating calls are restricted to browser-extension origins, `null`, and
+localhost; other web origins receive `403`.
 
 ### Build the browser extension
 

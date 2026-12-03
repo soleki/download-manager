@@ -175,14 +175,18 @@ async fn start_download(
     emit_view(app, view.clone());
 
     if torrent {
-        if let Err(err) = spawn_torrent(app.clone(), id.clone(), url).await {
-            let message = err.clone();
-            update_job(app, &id, |rec| {
-                rec.view.state = "error".into();
-                rec.view.error = Some(message);
-            });
-            return Err(err);
-        }
+        // Torrent setup (DHT, metadata, trackers) can take a moment; keep the
+        // add request responsive and report failures through the job itself.
+        let bg_app = app.clone();
+        let bg_id = id.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Err(err) = spawn_torrent(bg_app.clone(), bg_id.clone(), url).await {
+                update_job(&bg_app, &bg_id, |rec| {
+                    rec.view.state = "error".into();
+                    rec.view.error = Some(err);
+                });
+            }
+        });
     } else {
         spawn_http(app.clone(), id, url);
     }
@@ -302,10 +306,26 @@ async fn spawn_torrent(app: AppHandle, id: String, url: String) -> Result<(), St
         let st = app.state::<AppState>();
         (st.torrent_dir.clone(), Arc::clone(&st.torrent_engine))
     };
+
+    update_job(&app, &id, |rec| {
+        rec.view.state = "initializing".into();
+    });
+
     let engine = cell
         .get_or_try_init(|| async { TorrentEngine::new(dir).await.map_err(|e| e.to_string()) })
         .await?;
     let job = engine.add(&url, false).await.map_err(|e| e.to_string())?;
+
+    // The job may have been removed while metadata was being fetched.
+    let still_wanted = {
+        let st = app.state::<AppState>();
+        let jobs = st.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        jobs.contains_key(&id)
+    };
+    if !still_wanted {
+        let _ = job.remove(false).await;
+        return Ok(());
+    }
 
     let progress = job.progress();
     let output = job.output_path().to_string_lossy().into_owned();
@@ -562,23 +582,35 @@ async fn bridge_health() -> &'static str {
     "ok"
 }
 
+/// Only browser extensions, `null` (sandboxed pages), and local tools may call
+/// the mutating bridge endpoints. A missing Origin means a direct local caller.
+fn origin_allowed(headers: &HeaderMap) -> bool {
+    match headers.get("origin").and_then(|v| v.to_str().ok()) {
+        None => true,
+        Some(origin) => {
+            origin == "null"
+                || origin.contains("extension://")
+                || origin.starts_with("http://localhost")
+                || origin.starts_with("http://127.0.0.1")
+        }
+    }
+}
+
+fn forbidden() -> AxumResponse {
+    (
+        StatusCode::FORBIDDEN,
+        Json(serde_json::json!({ "error": "forbidden origin" })),
+    )
+        .into_response()
+}
+
 async fn bridge_add(
     AxumState(app): AxumState<AppHandle>,
     headers: HeaderMap,
     Json(req): Json<AddRequest>,
 ) -> AxumResponse {
-    if let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok()) {
-        let allowed = origin == "null"
-            || origin.contains("extension://")
-            || origin.starts_with("http://localhost")
-            || origin.starts_with("http://127.0.0.1");
-        if !allowed {
-            return (
-                StatusCode::FORBIDDEN,
-                Json(serde_json::json!({ "error": "forbidden origin" })),
-            )
-                .into_response();
-        }
+    if !origin_allowed(&headers) {
+        return forbidden();
     }
 
     match start_download(&app, req.url, req.connections).await {
@@ -591,6 +623,14 @@ async fn bridge_add(
     }
 }
 
+/// Read-only snapshot of the queue, handy for debugging and future UI work.
+async fn bridge_jobs(AxumState(app): AxumState<AppHandle>, headers: HeaderMap) -> AxumResponse {
+    if !origin_allowed(&headers) {
+        return forbidden();
+    }
+    (StatusCode::OK, Json(jobs_snapshot(&app))).into_response()
+}
+
 fn spawn_bridge(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let cors = CorsLayer::new()
@@ -599,6 +639,7 @@ fn spawn_bridge(app: AppHandle) {
             .allow_headers(Any);
         let router = Router::new()
             .route("/health", get(bridge_health))
+            .route("/jobs", get(bridge_jobs))
             .route("/add", post(bridge_add))
             .layer(cors)
             .with_state(app);
