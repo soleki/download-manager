@@ -31,8 +31,8 @@ struct AppState {
     engine: Downloader,
     jobs: Mutex<HashMap<String, JobRecord>>,
     next_id: AtomicU64,
-    download_dir: PathBuf,
-    torrent_dir: PathBuf,
+    download_dir: Mutex<PathBuf>,
+    settings_path: PathBuf,
     torrent_engine: Arc<tokio::sync::OnceCell<TorrentEngine>>,
 }
 
@@ -65,6 +65,30 @@ struct Settings {
     download_dir: String,
     bridge_port: u16,
     version: String,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct StoredSettings {
+    #[serde(default)]
+    download_dir: Option<String>,
+}
+
+fn current_download_dir(app: &AppHandle) -> PathBuf {
+    let st = app.state::<AppState>();
+    let dir = st
+        .download_dir
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    dir
+}
+
+fn settings_payload(app: &AppHandle) -> Settings {
+    Settings {
+        download_dir: current_download_dir(app).to_string_lossy().into_owned(),
+        bridge_port: BRIDGE_PORT,
+        version: env!("CARGO_PKG_VERSION").to_string(),
+    }
 }
 
 #[derive(Deserialize)]
@@ -195,7 +219,7 @@ async fn start_download(
 }
 
 fn spawn_http(app: AppHandle, id: String, url: String) {
-    let (engine, dir, connections) = {
+    let (engine, connections) = {
         let st = app.state::<AppState>();
         let connections = st
             .jobs
@@ -204,8 +228,9 @@ fn spawn_http(app: AppHandle, id: String, url: String) {
             .get(&id)
             .map(|r| r.connections)
             .unwrap_or(8);
-        (st.engine.clone(), st.download_dir.clone(), connections)
+        (st.engine.clone(), connections)
     };
+    let dir = current_download_dir(&app);
 
     let cancel = CancellationToken::new();
     {
@@ -302,19 +327,28 @@ fn spawn_http(app: AppHandle, id: String, url: String) {
 }
 
 async fn spawn_torrent(app: AppHandle, id: String, url: String) -> Result<(), String> {
-    let (dir, cell) = {
+    let dir = current_download_dir(&app);
+    let cell = {
         let st = app.state::<AppState>();
-        (st.torrent_dir.clone(), Arc::clone(&st.torrent_engine))
+        Arc::clone(&st.torrent_engine)
     };
 
     update_job(&app, &id, |rec| {
         rec.view.state = "initializing".into();
     });
 
+    let init_dir = dir.clone();
     let engine = cell
-        .get_or_try_init(|| async { TorrentEngine::new(dir).await.map_err(|e| e.to_string()) })
+        .get_or_try_init(|| async move {
+            TorrentEngine::new(init_dir)
+                .await
+                .map_err(|e| e.to_string())
+        })
         .await?;
-    let job = engine.add(&url, false).await.map_err(|e| e.to_string())?;
+    let job = engine
+        .add(&url, false, Some(dir))
+        .await
+        .map_err(|e| e.to_string())?;
 
     // The job may have been removed while metadata was being fetched.
     let still_wanted = {
@@ -511,27 +545,49 @@ async fn remove_job(app: AppHandle, id: String, delete_files: Option<bool>) -> R
 
 #[tauri::command]
 fn get_settings(app: AppHandle) -> Settings {
-    let st = app.state::<AppState>();
-    Settings {
-        download_dir: st.download_dir.to_string_lossy().into_owned(),
-        bridge_port: BRIDGE_PORT,
-        version: env!("CARGO_PKG_VERSION").to_string(),
+    settings_payload(&app)
+}
+
+/// Change the folder new downloads go to. Existing jobs keep their files where
+/// they are; the setting is persisted between launches.
+#[tauri::command]
+fn set_download_dir(app: AppHandle, path: String) -> Result<Settings, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("Choose a download folder first".into());
     }
+
+    let dir = PathBuf::from(trimmed);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Cannot create that folder: {e}"))?;
+
+    let probe = dir.join(format!(".dm-write-test-{}", std::process::id()));
+    std::fs::write(&probe, b"").map_err(|e| format!("That folder is not writable: {e}"))?;
+    let _ = std::fs::remove_file(&probe);
+
+    {
+        let st = app.state::<AppState>();
+        *st.download_dir.lock().unwrap_or_else(|e| e.into_inner()) = dir.clone();
+        let stored = StoredSettings {
+            download_dir: Some(dir.to_string_lossy().into_owned()),
+        };
+        if let Ok(json) = serde_json::to_string_pretty(&stored) {
+            let _ = std::fs::write(&st.settings_path, json);
+        }
+    }
+
+    Ok(settings_payload(&app))
 }
 
 #[tauri::command]
 fn open_folder(app: AppHandle, id: Option<String>) -> Result<(), String> {
-    let st = app.state::<AppState>();
     let selected = id.and_then(|id| {
-        st.jobs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&id)
-            .and_then(|r| r.view.path.clone())
+        let st = app.state::<AppState>();
+        let jobs = st.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        jobs.get(&id).and_then(|r| r.view.path.clone())
     });
     match selected {
         Some(path) => reveal(Path::new(&path)),
-        None => reveal(&st.download_dir),
+        None => reveal(&current_download_dir(&app)),
     }
 }
 
@@ -659,21 +715,42 @@ fn spawn_bridge(app: AppHandle) {
 
 fn main() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
-            let base = app
+            let default_dir = app
                 .path()
                 .download_dir()
-                .unwrap_or_else(|_| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-            let download_dir = base.join("Download Manager");
-            std::fs::create_dir_all(&download_dir)?;
+                .unwrap_or_else(|_| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+                .join("Download Manager");
+
+            let config_dir = app.path().app_config_dir()?;
+            std::fs::create_dir_all(&config_dir)?;
+            let settings_path = config_dir.join("settings.json");
+            let stored = std::fs::read_to_string(&settings_path)
+                .ok()
+                .and_then(|text| {
+                    // Tolerate a UTF-8 BOM from hand-edited settings files.
+                    serde_json::from_str::<StoredSettings>(text.trim_start_matches('\u{feff}')).ok()
+                })
+                .unwrap_or_default();
+
+            let mut download_dir = stored
+                .download_dir
+                .map(PathBuf::from)
+                .filter(|path| !path.as_os_str().is_empty())
+                .unwrap_or_else(|| default_dir.clone());
+            if std::fs::create_dir_all(&download_dir).is_err() {
+                download_dir = default_dir;
+                std::fs::create_dir_all(&download_dir)?;
+            }
 
             let engine = Downloader::with_user_agent(USER_AGENT)?;
             app.manage(AppState {
                 engine,
                 jobs: Mutex::new(HashMap::new()),
                 next_id: AtomicU64::new(1),
-                download_dir: download_dir.clone(),
-                torrent_dir: download_dir,
+                download_dir: Mutex::new(download_dir),
+                settings_path,
                 torrent_engine: Arc::new(tokio::sync::OnceCell::new()),
             });
 
@@ -687,6 +764,7 @@ fn main() {
             resume_job,
             remove_job,
             get_settings,
+            set_download_dir,
             open_folder
         ])
         .run(tauri::generate_context!())

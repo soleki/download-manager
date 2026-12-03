@@ -212,13 +212,24 @@ impl Downloader {
         let ranges = info.ranges && info.total.is_some();
         let total = info.total.unwrap_or(0);
 
-        let name = opts
-            .filename
+        let explicit_name = opts.filename.clone();
+        let mut name = explicit_name
             .clone()
             .or_else(|| info.filename.clone())
             .or_else(|| util::filename_from_url(&info.url))
             .unwrap_or_else(|| "download".to_string());
-        let name = util::sanitize_filename(&name);
+        name = util::sanitize_filename(&name);
+
+        // Servers frequently send a filename with no extension. Fill it in from
+        // the content type, then from the final URL (e.g. `file` + rar).
+        if explicit_name.is_none() && Path::new(&name).extension().is_none() {
+            if let Some(ext) = util::extension_for_content_type(info.content_type.as_deref())
+                .map(str::to_string)
+                .or_else(|| util::extension_from_url(&info.url))
+            {
+                name = format!("{name}.{ext}");
+            }
+        }
 
         std::fs::create_dir_all(&opts.output_dir)?;
 
@@ -418,6 +429,14 @@ impl Downloader {
         if ranges {
             let _ = tokio::fs::remove_file(&state_path).await;
         }
+
+        // Last-resort extension fix: if headers and URL told us nothing, sniff
+        // the file signature so archives/binaries still open correctly.
+        let path = if opts.filename.is_none() {
+            util::add_extension_from_magic(path)
+        } else {
+            path
+        };
 
         Ok(DownloadOutcome::Completed {
             path,

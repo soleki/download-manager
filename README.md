@@ -8,8 +8,9 @@ pause/resume, browser integration, and site-specific importers.
 **Milestone 1 — download engine: done.** A standalone, UI-agnostic crate
 (`crates/dm-engine`) that does segmented HTTP(S) downloads with resumable state.
 
-**Milestone 2 — desktop app + torrents: done.** A Tauri v2 app with a dark UI,
-pause/resume/remove, and torrent/magnet support via `dm-torrent`.
+**Milestone 2 — desktop app + torrents: done.** A Tauri v2 app with a clean
+light/dark UI, pause/resume/remove, a changeable download folder, and
+torrent/magnet support via `dm-torrent`.
 
 **Milestone 3 — browser extension: done.** One Chromium build (Chrome, Edge,
 Brave, Opera, Vivaldi, Arc) and one Firefox build, sharing a loopback HTTP
@@ -90,7 +91,15 @@ cargo run -p download-manager
 
 The debug binary is at `target/debug/download-manager.exe`. Downloads are saved
 to `%USERPROFILE%\Downloads\Download Manager` on Windows (the platform download
-folder on macOS/Linux). HTTP(S), `.torrent` URLs, and magnet links all work.
+folder on macOS/Linux). Use **Save to → Change** in the app to pick any folder;
+the choice is stored in `settings.json` under the app config directory
+(`%APPDATA%\com.downloadmanager.desktop` on Windows) and applies to new
+downloads. HTTP(S), `.torrent` URLs, and magnet links all work.
+
+If the server or URL does not provide a filename extension, the engine infers
+one from the `Content-Type`, then the final URL, and finally sniffs the file
+signature after completion (so a RAR served as `application/octet-stream` is
+still saved as `name.rar`).
 
 The app also opens a loopback bridge on `127.0.0.1:6801` for the browser
 extension:

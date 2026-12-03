@@ -16,9 +16,16 @@ fn payload(len: usize) -> Vec<u8> {
     (0..len).map(|i| ((i * 31 + 7) % 251) as u8).collect()
 }
 
+#[derive(Clone)]
+struct ServerData {
+    bytes: Arc<Vec<u8>>,
+    content_type: Option<String>,
+}
+
 /// Minimal HTTP file server that honours `Range` requests and streams each
 /// 16 KiB chunk with a small delay, so pause/resume can be exercised.
-async fn file_handler(State(data): State<Arc<Vec<u8>>>, headers: HeaderMap) -> Response<Body> {
+async fn file_handler(State(state): State<ServerData>, headers: HeaderMap) -> Response<Body> {
+    let data = state.bytes.as_slice();
     let total = data.len() as u64;
     let range_header = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
 
@@ -79,13 +86,22 @@ async fn file_handler(State(data): State<Arc<Vec<u8>>>, headers: HeaderMap) -> R
             HeaderValue::from_str(&format!("bytes {start}-{end}/{total}")).unwrap(),
         );
     }
+    if let Some(content_type) = &state.content_type {
+        resp.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_str(content_type).unwrap(),
+        );
+    }
     resp
 }
 
-async fn spawn_server(data: Vec<u8>) -> String {
+async fn spawn_server(data: Vec<u8>, content_type: Option<&str>) -> String {
     let app = Router::new()
         .route("/file", get(file_handler))
-        .with_state(Arc::new(data));
+        .with_state(ServerData {
+            bytes: Arc::new(data),
+            content_type: content_type.map(str::to_string),
+        });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -98,7 +114,7 @@ async fn spawn_server(data: Vec<u8>) -> String {
 async fn downloads_in_segments_and_verifies_checksum() {
     let data = payload(4 * 1024 * 1024);
     let expected = hex::encode(Sha256::digest(&data));
-    let url = spawn_server(data.clone()).await;
+    let url = spawn_server(data.clone(), None).await;
 
     let dir = tempfile::tempdir().unwrap();
     let engine = Downloader::new().unwrap();
@@ -137,7 +153,7 @@ async fn downloads_in_segments_and_verifies_checksum() {
 async fn pauses_then_resumes_to_a_valid_file() {
     let data = payload(8 * 1024 * 1024);
     let expected = hex::encode(Sha256::digest(&data));
-    let url = spawn_server(data.clone()).await;
+    let url = spawn_server(data.clone(), None).await;
     let dir = tempfile::tempdir().unwrap();
 
     let cancel = CancellationToken::new();
@@ -194,4 +210,60 @@ async fn pauses_then_resumes_to_a_valid_file() {
     };
     assert_eq!(bytes, data.len() as u64);
     assert_eq!(std::fs::read(&path).unwrap(), data);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn infers_extension_from_content_type() {
+    let data = payload(256 * 1024);
+    let url = spawn_server(data.clone(), Some("application/x-rar-compressed")).await;
+    let dir = tempfile::tempdir().unwrap();
+
+    let outcome = Downloader::new()
+        .unwrap()
+        .download(
+            &url,
+            DownloadOptions {
+                output_dir: dir.path().to_path_buf(),
+                connections: 2,
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let DownloadOutcome::Completed { path, .. } = outcome else {
+        panic!("expected completion, got {outcome:?}");
+    };
+    assert_eq!(path.extension().and_then(|e| e.to_str()), Some("rar"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sniff_extension_from_magic_when_headers_are_useless() {
+    let mut data = b"Rar!\x1a\x07\x01\x00".to_vec();
+    data.extend(payload(256 * 1024));
+    let url = spawn_server(data, Some("application/octet-stream")).await;
+    let dir = tempfile::tempdir().unwrap();
+
+    let outcome = Downloader::new()
+        .unwrap()
+        .download(
+            &url,
+            DownloadOptions {
+                output_dir: dir.path().to_path_buf(),
+                connections: 2,
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let DownloadOutcome::Completed { path, .. } = outcome else {
+        panic!("expected completion, got {outcome:?}");
+    };
+    assert_eq!(path.extension().and_then(|e| e.to_str()), Some("rar"));
+    assert!(std::fs::read(&path).unwrap().starts_with(b"Rar!\x1a\x07"));
 }

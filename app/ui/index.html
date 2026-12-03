@@ -10,53 +10,74 @@
     <div class="app">
       <header class="topbar">
         <div class="brand">
-          <div class="logo">↓</div>
+          <div class="logo" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+              stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 3v12" />
+              <path d="m7 10 5 5 5-5" />
+              <path d="M4 19h16" />
+            </svg>
+          </div>
           <div class="brand-text">
             <h1>Download Manager</h1>
-            <p id="folder">Loading…</p>
+            <p>Fast multi-connection downloads and torrents</p>
           </div>
         </div>
-        <div class="top-actions">
-          <span class="pill" id="bridge">Bridge :6801</span>
-          <button id="open-folder" class="ghost" title="Open the downloads folder">
-            Open downloads
-          </button>
+        <div class="bridge" title="Local connection for the browser extension">
+          <span id="bridge-dot" class="dot"></span>
+          <span id="bridge-label">Bridge :6801</span>
         </div>
       </header>
 
-      <section class="add">
-        <input
-          id="url"
-          type="text"
-          placeholder="Paste a URL, magnet link, or .torrent URL…"
-          autocomplete="off"
-          spellcheck="false"
-        />
-        <select id="connections" title="Parallel connections per file">
-          <option value="4">4 connections</option>
-          <option value="8" selected>8 connections</option>
-          <option value="16">16 connections</option>
-          <option value="32">32 connections</option>
-        </select>
-        <button id="add" class="primary">Download</button>
+      <section class="panel add-panel">
+        <div class="add-row">
+          <input
+            id="url"
+            type="text"
+            placeholder="Paste a URL, magnet link, or .torrent URL"
+            autocomplete="off"
+            spellcheck="false"
+            enterkeyhint="go"
+            aria-label="Download URL"
+          />
+          <select id="connections" aria-label="Parallel connections">
+            <option value="4">4 conn</option>
+            <option value="8" selected>8 conn</option>
+            <option value="16">16 conn</option>
+            <option value="32">32 conn</option>
+          </select>
+          <button id="add" class="primary">Download</button>
+        </div>
+
+        <div class="location-row">
+          <span class="location-label">Save to</span>
+          <span id="folder-path" class="folder-path" title="Loading…">Loading…</span>
+          <div class="location-actions">
+            <button id="change-folder" class="ghost">Change</button>
+            <button id="open-folder" class="ghost">Open</button>
+          </div>
+        </div>
       </section>
 
-      <section class="stats">
-        <div class="stat">
-          <span id="count-active">0</span>
-          <label>active</label>
+      <section class="toolbar">
+        <div class="stats">
+          <div class="stat">
+            <strong id="count-active">0</strong>
+            <span>active</span>
+          </div>
+          <div class="stat">
+            <strong id="count-done">0</strong>
+            <span>completed</span>
+          </div>
+          <div class="stat">
+            <strong id="total-speed">0 B/s</strong>
+            <span>total speed</span>
+          </div>
         </div>
-        <div class="stat">
-          <span id="count-done">0</span>
-          <label>completed</label>
-        </div>
-        <div class="stat wide">
-          <span id="total-speed">0 B/s</span>
-          <label>total speed</label>
-        </div>
-        <nav class="tabs" id="tabs">
+
+        <nav class="tabs" id="tabs" aria-label="Filter downloads">
           <button data-filter="all" class="active">All</button>
-          <button data-filter="downloading">Downloading</button>
+          <button data-filter="downloading">Active</button>
           <button data-filter="paused">Paused</button>
           <button data-filter="completed">Completed</button>
           <button data-filter="torrent">Torrents</button>
@@ -64,15 +85,22 @@
         </nav>
       </section>
 
-      <main id="jobs" class="jobs"></main>
+      <main id="jobs" class="jobs" aria-live="polite"></main>
 
-      <div id="empty" class="empty">
-        <div class="empty-icon">⤓</div>
-        <h2>Nothing here yet</h2>
-        <p>Paste a link or magnet above. The browser extension can also send downloads here.</p>
+      <div id="empty" class="empty" hidden>
+        <div class="empty-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"
+            stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 3v11" />
+            <path d="m7 10 5 5 5-5" />
+            <path d="M5 20h14" />
+          </svg>
+        </div>
+        <h2 id="empty-title">Nothing here yet</h2>
+        <p id="empty-text">Paste a link or magnet above to get started.</p>
       </div>
 
-      <div id="toast" class="toast"></div>
+      <div id="toast" class="toast" role="status" aria-live="polite"></div>
     </div>
     <script src="main.js"></script>
   </body>

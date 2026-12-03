@@ -36,21 +36,38 @@ impl TorrentEngine {
     }
 
     /// Add a magnet link, an HTTP(S) `.torrent` URL, or any source understood
-    /// by librqbit.
-    pub async fn add(&self, source: &str, paused: bool) -> Result<TorrentJob> {
+    /// by librqbit. `output_dir` overrides the session default for this torrent,
+    /// which lets the app change its download folder at runtime.
+    pub async fn add(
+        &self,
+        source: &str,
+        paused: bool,
+        output_dir: Option<PathBuf>,
+    ) -> Result<TorrentJob> {
         let add = librqbit::AddTorrent::from_url(source.to_string());
-        self.add_inner(add, paused).await
+        self.add_inner(add, paused, output_dir).await
     }
 
     /// Add a `.torrent` file that is already in memory.
-    pub async fn add_bytes(&self, bytes: Vec<u8>, paused: bool) -> Result<TorrentJob> {
+    pub async fn add_bytes(
+        &self,
+        bytes: Vec<u8>,
+        paused: bool,
+        output_dir: Option<PathBuf>,
+    ) -> Result<TorrentJob> {
         let add = librqbit::AddTorrent::from_bytes(bytes);
-        self.add_inner(add, paused).await
+        self.add_inner(add, paused, output_dir).await
     }
 
-    async fn add_inner(&self, add: librqbit::AddTorrent<'_>, paused: bool) -> Result<TorrentJob> {
+    async fn add_inner(
+        &self,
+        add: librqbit::AddTorrent<'_>,
+        paused: bool,
+        output_dir: Option<PathBuf>,
+    ) -> Result<TorrentJob> {
         let opts = librqbit::AddTorrentOptions {
             paused,
+            output_folder: output_dir.map(|path| path.to_string_lossy().into_owned()),
             ..Default::default()
         };
         let response = self
