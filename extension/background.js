@@ -29,12 +29,28 @@ async function getSettings() {
   }
 }
 
-async function sendToApp(url) {
+/** Extract a usable server-provided name from a downloads API item. */
+function suggestedName(item) {
+  const raw = item && item.filename;
+  if (!raw) return undefined;
+  // The API may expose an absolute path; keep only the final segment.
+  const base = String(raw).split(/[\\/]/).pop() || "";
+  if (!base || /^unconfirmed/i.test(base)) return undefined;
+  if (/\.(crdownload|part|tmp|download)$/i.test(base)) return undefined;
+  // Require a real extension so the app engine can still probe for a better name.
+  if (!/\.[a-z0-9]{1,12}$/i.test(base)) return undefined;
+  return base;
+}
+
+async function sendToApp(url, filename) {
   const { bridgePort } = await getSettings();
+  const body = { url };
+  // Chromium derives this from Content-Disposition, so prefer the server's name.
+  if (filename && typeof filename === "string") body.filename = filename;
   const response = await fetch(`http://127.0.0.1:${bridgePort}/add`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ url }),
+    body: JSON.stringify(body),
   });
   if (!response.ok) {
     const text = await response.text().catch(() => "");
@@ -117,7 +133,7 @@ api.downloads.onCreated.addListener(async (item) => {
     /* ignore */
   }
 
-  sendToApp(url)
+  sendToApp(url, suggestedName(item))
     .then(() => flashBadge(true))
     .catch(() => flashBadge(false));
 });
@@ -200,7 +216,7 @@ api.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (!message || typeof message.type !== "string") return false;
 
   if (message.type === "send") {
-    const reply = sendToApp(message.url)
+    const reply = sendToApp(message.url, message.filename)
       .then((view) => ({ ok: true, view }))
       .catch((err) => ({ ok: false, error: String(err) }));
     // Firefox resolves the listener through the returned Promise; Chromium

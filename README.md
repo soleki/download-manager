@@ -16,6 +16,10 @@ torrent/magnet support via `dm-torrent`.
 Brave, Opera, Vivaldi, Arc) and one Firefox build, sharing a loopback HTTP
 bridge with the app.
 
+**Milestone 4 — history + built-in browser: done.** A persistent history view
+with IDM-style categories, plus a secured browser embedded in the app whose
+downloads are handed straight to the download engine.
+
 ## Architecture
 
 | Crate | Responsibility |
@@ -99,7 +103,25 @@ downloads. HTTP(S), `.torrent` URLs, and magnet links all work.
 If the server or URL does not provide a filename extension, the engine infers
 one from the `Content-Type`, then the final URL, and finally sniffs the file
 signature after completion (so a RAR served as `application/octet-stream` is
-still saved as `name.rar`).
+still saved as `name.rar`). Names are chosen in this order: an explicit name
+from the caller (app, extension, or browser), then the server's
+`Content-Disposition` filename (including RFC 5987 `filename*=charset'lang'value`),
+then the final URL. Server-provided names therefore win over random URL slugs.
+
+The **History** tab lists completed downloads with categories (video, audio,
+images, documents, archives, programs, torrents, other). Each row can open the
+file, reveal it in its folder, or remove it from history. History is stored as
+`history.json` beside `settings.json`, capped at 2000 entries, and updated as
+downloads finish.
+
+Click **Browse** to open the built-in browser. It is a normal Tauri webview
+restricted to `http(s)`, with popups denied and `target="_blank"` links kept in
+the same view. Downloads started there are cancelled in the webview and routed
+into the app engine (history source `browser`), so progress, resume, and the
+download folder all behave like any other job. The external page webview has no
+Tauri IPC capability; only the trusted browser chrome (`browser-chrome`) can
+call the app. Pages that require the browser's login cookies may still fail for
+authenticated downloads, because the engine fetches with its own HTTP client.
 
 The app also opens a loopback bridge on `127.0.0.1:6801` for the browser
 extension:
@@ -108,7 +130,11 @@ extension:
 |---|---|
 | `GET /health` | Liveness check, returns `ok`. |
 | `GET /jobs` | Snapshot of the current queue (debugging/tooling). |
-| `POST /add` | Add a download: `{ "url": "...", "connections": 8 }`. |
+| `POST /add` | Add a download: `{ "url": "...", "connections": 8, "filename": "optional" }`. |
+
+The optional `filename` is only used for a name the browser derived from the
+server; the engine still fills in a missing extension and falls back to
+`Content-Disposition` when it is absent.
 
 Mutating calls are restricted to browser-extension origins, `null`, and
 localhost; other web origins receive `403`.
@@ -130,13 +156,16 @@ files. Load `dist/chromium` via *Load unpacked* in a Chromium browser, or
 2. **Desktop app** — queue, live progress, pause/resume, torrents — done.
 3. **Browser extension** — context menu, download takeover, media sniffing
    (`.mp4`, `.m3u8`, `.mpd`, images) — done for Chromium + Firefox.
-4. **Persistence** — SQLite history/queue (`dm-store`).
-5. **HLS/DASH** — segment reassembly for streams (`dm-media`).
-6. **Telegram** — paste a `t.me/...` link, resolve public media over plain HTTPS
+4. **History + built-in browser** — category filters, open/reveal/remove,
+   embedded browser with download takeover — done.
+5. **Persistence** — SQLite queue/history (`dm-store`) for very large
+   histories; the current JSON store is capped and survives restarts.
+6. **HLS/DASH** — segment reassembly for streams (`dm-media`).
+7. **Telegram** — paste a `t.me/...` link, resolve public media over plain HTTPS
    (no API key); optional MTProto for private content.
-7. **MEGA** — public folder/file links, then full account login.
-8. **Polish** — scheduler, categories, clipboard capture, notifications,
-   Safari (requires Apple's extension converter).
+8. **MEGA** — public folder/file links, then full account login.
+9. **Polish** — scheduler, clipboard capture, notifications, Safari (requires
+   Apple's extension converter).
 
 ## Notes
 

@@ -51,6 +51,10 @@
   box-sizing: border-box;
 }
 
+[hidden] {
+  display: none !important;
+}
+
 html,
 body {
   height: 100%;
@@ -160,6 +164,31 @@ select:focus-visible {
   flex: 0 0 auto;
   font-size: 11.5px;
   color: var(--muted);
+}
+
+.topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex: 0 0 auto;
+}
+
+.browse-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 13px;
+  font-weight: 500;
+}
+
+.browse-btn svg {
+  width: 15px;
+  height: 15px;
+  color: var(--accent);
+}
+
+.browse-btn:hover svg {
+  color: var(--text);
 }
 
 .dot {
@@ -303,6 +332,62 @@ select:focus-visible {
   justify-content: space-between;
   gap: 14px;
   flex-wrap: wrap;
+}
+
+.toolbar-left {
+  display: flex;
+  align-items: center;
+  gap: 15px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.segmented {
+  display: inline-flex;
+  gap: 2px;
+  padding: 3px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  flex: 0 0 auto;
+}
+
+.segmented button {
+  padding: 6px 14px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12.5px;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.segmented button:hover {
+  color: var(--text);
+  background: var(--surface);
+}
+
+.segmented button.active {
+  background: var(--surface);
+  color: var(--text);
+  font-weight: 600;
+  box-shadow: var(--shadow-sm);
+}
+
+.history-summary {
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.ghost.danger:hover {
+  color: var(--red);
+  border-color: var(--red);
+  background: var(--red-soft);
+}
+
+.category-bar {
+  align-self: flex-start;
 }
 
 .stats {
@@ -562,6 +647,66 @@ select:focus-visible {
 
 .icon-btn[hidden] {
   display: none;
+}
+
+/* ---------- history ---------- */
+
+.history-row .job-main {
+  gap: 4px;
+}
+
+.history-meta {
+  font-size: 11.5px;
+}
+
+.history-path {
+  font-family: ui-monospace, "SFMono-Regular", "Cascadia Code", Consolas, monospace;
+  font-size: 11px;
+}
+
+.category-badge {
+  color: var(--text-soft);
+  background: var(--surface-2);
+}
+
+.job-icon.cat-video {
+  color: #8b5cf6;
+  background: rgba(139, 92, 246, 0.12);
+}
+
+.job-icon.cat-audio {
+  color: #ec4899;
+  background: rgba(236, 72, 153, 0.12);
+}
+
+.job-icon.cat-image {
+  color: #0d9488;
+  background: rgba(13, 148, 136, 0.12);
+}
+
+.job-icon.cat-document {
+  color: #2563eb;
+  background: rgba(37, 99, 235, 0.12);
+}
+
+.job-icon.cat-archive {
+  color: #d97706;
+  background: rgba(217, 119, 6, 0.12);
+}
+
+.job-icon.cat-program {
+  color: #16a34a;
+  background: rgba(22, 163, 74, 0.12);
+}
+
+.job-icon.cat-torrent {
+  color: #ea580c;
+  background: rgba(234, 88, 12, 0.12);
+}
+
+.job-icon.cat-other {
+  color: var(--muted);
+  background: var(--surface-2);
 }
 
 /* ---------- empty + toast ---------- */

@@ -1,6 +1,7 @@
 {
   "identifier": "default",
-  "description": "Default capability for the main window",
+  "description": "Capability for the main window and the trusted browser chrome. The external browser page webview is intentionally excluded so remote content cannot call app commands.",
   "windows": ["main"],
+  "webviews": ["main", "browser-chrome"],
   "permissions": ["core:default", "dialog:default"]
 }

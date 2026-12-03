@@ -23,9 +23,20 @@
             <p>Fast multi-connection downloads and torrents</p>
           </div>
         </div>
-        <div class="bridge" title="Local connection for the browser extension">
-          <span id="bridge-dot" class="dot"></span>
-          <span id="bridge-label">Bridge :6801</span>
+        <div class="topbar-actions">
+          <button id="browse" class="ghost browse-btn" title="Open the built-in browser">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"
+              stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="9" />
+              <path d="M3 12h18" />
+              <path d="M12 3a15 15 0 0 1 0 18a15 15 0 0 1 0-18" />
+            </svg>
+            <span>Browse</span>
+          </button>
+          <div class="bridge" title="Local connection for the browser extension">
+            <span id="bridge-dot" class="dot"></span>
+            <span id="bridge-label">Bridge :6801</span>
+          </div>
         </div>
       </header>
 
@@ -60,19 +71,26 @@
       </section>
 
       <section class="toolbar">
-        <div class="stats">
-          <div class="stat">
-            <strong id="count-active">0</strong>
-            <span>active</span>
+        <div class="toolbar-left">
+          <nav class="segmented" id="views" aria-label="Switch view">
+            <button data-view="downloads" class="active">Downloads</button>
+            <button data-view="history">History</button>
+          </nav>
+          <div class="stats" id="download-stats">
+            <div class="stat">
+              <strong id="count-active">0</strong>
+              <span>active</span>
+            </div>
+            <div class="stat">
+              <strong id="count-done">0</strong>
+              <span>completed</span>
+            </div>
+            <div class="stat">
+              <strong id="total-speed">0 B/s</strong>
+              <span>total speed</span>
+            </div>
           </div>
-          <div class="stat">
-            <strong id="count-done">0</strong>
-            <span>completed</span>
-          </div>
-          <div class="stat">
-            <strong id="total-speed">0 B/s</strong>
-            <span>total speed</span>
-          </div>
+          <div class="history-summary" id="history-summary" hidden>0 files</div>
         </div>
 
         <nav class="tabs" id="tabs" aria-label="Filter downloads">
@@ -83,9 +101,24 @@
           <button data-filter="torrent">Torrents</button>
           <button data-filter="error">Failed</button>
         </nav>
+
+        <button id="clear-history" class="ghost danger" hidden>Clear history</button>
       </section>
 
+      <nav class="tabs category-bar" id="history-tabs" aria-label="Filter history" hidden>
+        <button data-category="all" class="active">All</button>
+        <button data-category="video">Video</button>
+        <button data-category="audio">Audio</button>
+        <button data-category="image">Images</button>
+        <button data-category="document">Documents</button>
+        <button data-category="archive">Archives</button>
+        <button data-category="program">Programs</button>
+        <button data-category="torrent">Torrents</button>
+        <button data-category="other">Other</button>
+      </nav>
+
       <main id="jobs" class="jobs" aria-live="polite"></main>
+      <main id="history" class="jobs history-list" aria-live="polite" hidden></main>
 
       <div id="empty" class="empty" hidden>
         <div class="empty-icon" aria-hidden="true">

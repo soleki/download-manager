@@ -112,7 +112,11 @@ fn parse_content_disposition(value: &str) -> Option<String> {
             .unwrap_or(rest)
             .trim()
             .trim_matches('"');
-        let encoded = rest.split_once("''").map(|(_, e)| e).unwrap_or(rest);
+        let encoded = rest.split_once('\'').map(|(_, tail)| tail).unwrap_or(rest);
+        let encoded = encoded
+            .split_once('\'')
+            .map(|(_, value)| value)
+            .unwrap_or(encoded);
         let decoded = percent_encoding::percent_decode_str(encoded)
             .decode_utf8_lossy()
             .to_string();
@@ -160,6 +164,24 @@ mod tests {
         assert_eq!(
             parse_content_disposition("attachment; filename*=UTF-8''na%C3%AFve%20file.txt"),
             Some("naïve file.txt".to_string())
+        );
+    }
+
+    #[test]
+    fn parses_language_tagged_extended_filename() {
+        assert_eq!(
+            parse_content_disposition("attachment; filename*=UTF-8'en'%E2%82%AC%20rates.pdf"),
+            Some("€ rates.pdf".to_string())
+        );
+    }
+
+    #[test]
+    fn prefers_extended_filename_over_plain() {
+        assert_eq!(
+            parse_content_disposition(
+                "attachment; filename=\"fallback.bin\"; filename*=UTF-8''real%20name.zip"
+            ),
+            Some("real name.zip".to_string())
         );
     }
 }

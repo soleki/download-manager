@@ -20,6 +20,7 @@ fn payload(len: usize) -> Vec<u8> {
 struct ServerData {
     bytes: Arc<Vec<u8>>,
     content_type: Option<String>,
+    disposition: Option<String>,
 }
 
 /// Minimal HTTP file server that honours `Range` requests and streams each
@@ -92,15 +93,26 @@ async fn file_handler(State(state): State<ServerData>, headers: HeaderMap) -> Re
             HeaderValue::from_str(content_type).unwrap(),
         );
     }
+    if let Some(disposition) = &state.disposition {
+        resp.headers_mut().insert(
+            header::CONTENT_DISPOSITION,
+            HeaderValue::from_str(disposition).unwrap(),
+        );
+    }
     resp
 }
 
-async fn spawn_server(data: Vec<u8>, content_type: Option<&str>) -> String {
+async fn spawn_server(
+    data: Vec<u8>,
+    content_type: Option<&str>,
+    disposition: Option<&str>,
+) -> String {
     let app = Router::new()
         .route("/file", get(file_handler))
         .with_state(ServerData {
             bytes: Arc::new(data),
             content_type: content_type.map(str::to_string),
+            disposition: disposition.map(str::to_string),
         });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -114,7 +126,7 @@ async fn spawn_server(data: Vec<u8>, content_type: Option<&str>) -> String {
 async fn downloads_in_segments_and_verifies_checksum() {
     let data = payload(4 * 1024 * 1024);
     let expected = hex::encode(Sha256::digest(&data));
-    let url = spawn_server(data.clone(), None).await;
+    let url = spawn_server(data.clone(), None, None).await;
 
     let dir = tempfile::tempdir().unwrap();
     let engine = Downloader::new().unwrap();
@@ -153,7 +165,7 @@ async fn downloads_in_segments_and_verifies_checksum() {
 async fn pauses_then_resumes_to_a_valid_file() {
     let data = payload(8 * 1024 * 1024);
     let expected = hex::encode(Sha256::digest(&data));
-    let url = spawn_server(data.clone(), None).await;
+    let url = spawn_server(data.clone(), None, None).await;
     let dir = tempfile::tempdir().unwrap();
 
     let cancel = CancellationToken::new();
@@ -215,7 +227,7 @@ async fn pauses_then_resumes_to_a_valid_file() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn infers_extension_from_content_type() {
     let data = payload(256 * 1024);
-    let url = spawn_server(data.clone(), Some("application/x-rar-compressed")).await;
+    let url = spawn_server(data.clone(), Some("application/x-rar-compressed"), None).await;
     let dir = tempfile::tempdir().unwrap();
 
     let outcome = Downloader::new()
@@ -243,7 +255,7 @@ async fn infers_extension_from_content_type() {
 async fn sniff_extension_from_magic_when_headers_are_useless() {
     let mut data = b"Rar!\x1a\x07\x01\x00".to_vec();
     data.extend(payload(256 * 1024));
-    let url = spawn_server(data, Some("application/octet-stream")).await;
+    let url = spawn_server(data, Some("application/octet-stream"), None).await;
     let dir = tempfile::tempdir().unwrap();
 
     let outcome = Downloader::new()
@@ -266,4 +278,72 @@ async fn sniff_extension_from_magic_when_headers_are_useless() {
     };
     assert_eq!(path.extension().and_then(|e| e.to_str()), Some("rar"));
     assert!(std::fs::read(&path).unwrap().starts_with(b"Rar!\x1a\x07"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn uses_filename_from_content_disposition() {
+    let data = payload(256 * 1024);
+    let url = spawn_server(
+        data,
+        Some("application/octet-stream"),
+        Some("attachment; filename=\"server-name.zip\""),
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+
+    let outcome = Downloader::new()
+        .unwrap()
+        .download(
+            &url,
+            DownloadOptions {
+                output_dir: dir.path().to_path_buf(),
+                connections: 2,
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let DownloadOutcome::Completed { path, .. } = outcome else {
+        panic!("expected completion, got {outcome:?}");
+    };
+    assert_eq!(
+        path.file_name().and_then(|n| n.to_str()),
+        Some("server-name.zip")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fills_extension_for_explicit_name() {
+    let data = payload(256 * 1024);
+    // The URL has no extension and the server sends no disposition; only the
+    // content type can tell us what the file is.
+    let url = spawn_server(data, Some("application/zip"), None).await;
+    let dir = tempfile::tempdir().unwrap();
+
+    let outcome = Downloader::new()
+        .unwrap()
+        .download(
+            &url,
+            DownloadOptions {
+                output_dir: dir.path().to_path_buf(),
+                connections: 2,
+                filename: Some("browser-suggested".to_string()),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let DownloadOutcome::Completed { path, .. } = outcome else {
+        panic!("expected completion, got {outcome:?}");
+    };
+    assert_eq!(
+        path.file_name().and_then(|n| n.to_str()),
+        Some("browser-suggested.zip")
+    );
 }
