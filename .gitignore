@@ -6,3 +6,6 @@
 node_modules/
 dist/
 .DS_Store
+
+# Tauri generated schemas
+app/src-tauri/gen/schemas/

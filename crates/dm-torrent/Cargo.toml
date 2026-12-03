@@ -1,0 +1,13 @@
+[package]
+name = "dm-torrent"
+description = "Torrent/magnet download support for the download manager, powered by librqbit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+librqbit = "9.1"
+serde = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }

@@ -1,0 +1,24 @@
+[package]
+name = "download-manager"
+description = "All-in-one download manager desktop app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+axum = "0.8"
+tower-http = { version = "0.6", features = ["cors"] }
+dm-engine = { path = "../../crates/dm-engine" }
+dm-torrent = { path = "../../crates/dm-torrent" }
+
+[features]
+custom-protocol = ["tauri/custom-protocol"]

@@ -1,0 +1,653 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::extract::State as AxumState;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response as AxumResponse};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use dm_engine::{DownloadOptions, DownloadOutcome, Downloader, Progress as HttpProgress};
+use dm_torrent::{TorrentEngine, TorrentJob};
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter, Manager};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+use tower_http::cors::{Any, CorsLayer};
+
+/// Local port the browser extension talks to.
+const BRIDGE_PORT: u16 = 6801;
+
+/// Some CDNs reject the default engine user-agent; a browser-like one avoids
+/// unnecessary 403s.
+const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) \
+    AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+struct AppState {
+    engine: Downloader,
+    jobs: Mutex<HashMap<String, JobRecord>>,
+    next_id: AtomicU64,
+    download_dir: PathBuf,
+    torrent_dir: PathBuf,
+    torrent_engine: Arc<tokio::sync::OnceCell<TorrentEngine>>,
+}
+
+struct JobRecord {
+    view: JobView,
+    connections: usize,
+    cancel: Option<CancellationToken>,
+    torrent: Option<TorrentJob>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct JobView {
+    id: String,
+    url: String,
+    name: String,
+    kind: String,
+    state: String,
+    downloaded: u64,
+    total: u64,
+    speed_bps: f64,
+    eta_secs: Option<f64>,
+    error: Option<String>,
+    path: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Settings {
+    download_dir: String,
+    bridge_port: u16,
+    version: String,
+}
+
+#[derive(Deserialize)]
+struct AddRequest {
+    url: String,
+    connections: Option<usize>,
+}
+
+fn jobs_snapshot(app: &AppHandle) -> Vec<JobView> {
+    let st = app.state::<AppState>();
+    let jobs = st.jobs.lock().unwrap_or_else(|e| e.into_inner());
+    let mut views: Vec<JobView> = jobs.values().map(|r| r.view.clone()).collect();
+    views.sort_by_key(|v| v.id.parse::<u64>().unwrap_or(0));
+    views
+}
+
+fn emit_view(app: &AppHandle, view: JobView) {
+    let _ = app.emit("job-update", view);
+}
+
+fn update_job(app: &AppHandle, id: &str, f: impl FnOnce(&mut JobRecord)) {
+    let st = app.state::<AppState>();
+    let view = {
+        let mut jobs = st.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        match jobs.get_mut(id) {
+            Some(rec) => {
+                f(rec);
+                Some(rec.view.clone())
+            }
+            None => None,
+        }
+    };
+    if let Some(view) = view {
+        emit_view(app, view);
+    }
+}
+
+fn display_name(url: &str) -> String {
+    if url.to_ascii_lowercase().starts_with("magnet:") {
+        return "Magnet download".to_string();
+    }
+    let no_query = url.split(['?', '#']).next().unwrap_or(url);
+    let last = no_query.rsplit('/').next().unwrap_or("");
+    if last.is_empty() {
+        "download".to_string()
+    } else {
+        last.to_string()
+    }
+}
+
+fn is_torrent(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.starts_with("magnet:")
+        || lower.ends_with(".torrent")
+        || lower.contains(".torrent?")
+        || lower.contains(".torrent#")
+}
+
+async fn start_download(
+    app: &AppHandle,
+    url: String,
+    connections: Option<usize>,
+) -> Result<JobView, String> {
+    let url = url.trim().to_string();
+    if url.is_empty() {
+        return Err("Enter a URL or magnet link".into());
+    }
+    let lower = url.to_ascii_lowercase();
+    if !(lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("magnet:"))
+    {
+        return Err("Only http(s) URLs and magnet links are supported".into());
+    }
+
+    let id = {
+        let st = app.state::<AppState>();
+        st.next_id.fetch_add(1, Ordering::SeqCst).to_string()
+    };
+    let torrent = is_torrent(&url);
+    let record = JobRecord {
+        view: JobView {
+            id: id.clone(),
+            url: url.clone(),
+            name: display_name(&url),
+            kind: if torrent { "torrent" } else { "http" }.to_string(),
+            state: "starting".to_string(),
+            downloaded: 0,
+            total: 0,
+            speed_bps: 0.0,
+            eta_secs: None,
+            error: None,
+            path: None,
+        },
+        connections: connections.unwrap_or(8).clamp(1, 32),
+        cancel: None,
+        torrent: None,
+    };
+
+    let view = {
+        let st = app.state::<AppState>();
+        let mut jobs = st.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        jobs.insert(id.clone(), record);
+        jobs.get(&id)
+            .map(|r| r.view.clone())
+            .unwrap_or_else(|| unreachable!())
+    };
+    emit_view(app, view.clone());
+
+    if torrent {
+        if let Err(err) = spawn_torrent(app.clone(), id.clone(), url).await {
+            let message = err.clone();
+            update_job(app, &id, |rec| {
+                rec.view.state = "error".into();
+                rec.view.error = Some(message);
+            });
+            return Err(err);
+        }
+    } else {
+        spawn_http(app.clone(), id, url);
+    }
+
+    Ok(view)
+}
+
+fn spawn_http(app: AppHandle, id: String, url: String) {
+    let (engine, dir, connections) = {
+        let st = app.state::<AppState>();
+        let connections = st
+            .jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .map(|r| r.connections)
+            .unwrap_or(8);
+        (st.engine.clone(), st.download_dir.clone(), connections)
+    };
+
+    let cancel = CancellationToken::new();
+    {
+        let st = app.state::<AppState>();
+        let mut jobs = st.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(rec) = jobs.get_mut(&id) {
+            rec.cancel = Some(cancel.clone());
+            rec.view.state = "downloading".into();
+            rec.view.error = None;
+        }
+    }
+    if let Some(view) = jobs_snapshot(&app).into_iter().find(|v| v.id == id) {
+        emit_view(&app, view);
+    }
+
+    let (tx, mut rx) = mpsc::unbounded_channel::<HttpProgress>();
+    {
+        let app = app.clone();
+        let id = id.clone();
+        tokio::spawn(async move {
+            while let Some(p) = rx.recv().await {
+                update_job(&app, &id, |rec| {
+                    rec.view.downloaded = p.downloaded;
+                    if let Some(total) = p.total {
+                        rec.view.total = total;
+                    }
+                    rec.view.speed_bps = p.speed_bps;
+                    rec.view.eta_secs = p.eta_secs;
+                });
+            }
+        });
+    }
+
+    tokio::spawn(async move {
+        let result = engine
+            .download(
+                &url,
+                DownloadOptions {
+                    output_dir: dir,
+                    connections,
+                    ..Default::default()
+                },
+                Some(cancel),
+                Some(tx),
+            )
+            .await;
+
+        match result {
+            Ok(DownloadOutcome::Completed { path, bytes, .. }) => {
+                update_job(&app, &id, |rec| {
+                    rec.view.state = "completed".into();
+                    rec.view.downloaded = bytes;
+                    rec.view.total = bytes;
+                    rec.view.speed_bps = 0.0;
+                    rec.view.eta_secs = None;
+                    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                        rec.view.name = name.to_string();
+                    }
+                    rec.view.path = Some(path.to_string_lossy().into_owned());
+                    rec.cancel = None;
+                });
+            }
+            Ok(DownloadOutcome::Paused { path, downloaded }) => {
+                update_job(&app, &id, |rec| {
+                    rec.view.state = "paused".into();
+                    rec.view.downloaded = downloaded;
+                    rec.view.speed_bps = 0.0;
+                    rec.view.eta_secs = None;
+                    rec.view.path = Some(path.to_string_lossy().into_owned());
+                    rec.cancel = None;
+                });
+            }
+            Err(err) => {
+                let paused = {
+                    let st = app.state::<AppState>();
+                    let jobs = st.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                    jobs.get(&id)
+                        .and_then(|r| r.cancel.as_ref())
+                        .map(|c| c.is_cancelled())
+                        .unwrap_or(false)
+                };
+                update_job(&app, &id, |rec| {
+                    rec.view.state = if paused { "paused" } else { "error" }.into();
+                    if !paused {
+                        rec.view.error = Some(err.to_string());
+                    }
+                    rec.view.speed_bps = 0.0;
+                    rec.view.eta_secs = None;
+                    rec.cancel = None;
+                });
+            }
+        }
+    });
+}
+
+async fn spawn_torrent(app: AppHandle, id: String, url: String) -> Result<(), String> {
+    let (dir, cell) = {
+        let st = app.state::<AppState>();
+        (st.torrent_dir.clone(), Arc::clone(&st.torrent_engine))
+    };
+    let engine = cell
+        .get_or_try_init(|| async { TorrentEngine::new(dir).await.map_err(|e| e.to_string()) })
+        .await?;
+    let job = engine.add(&url, false).await.map_err(|e| e.to_string())?;
+
+    let progress = job.progress();
+    let output = job.output_path().to_string_lossy().into_owned();
+    {
+        let st = app.state::<AppState>();
+        let mut jobs = st.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(rec) = jobs.get_mut(&id) {
+            rec.torrent = Some(job.clone());
+            rec.view.state = if progress.finished {
+                "completed"
+            } else {
+                "downloading"
+            }
+            .into();
+            rec.view.downloaded = progress.progress_bytes;
+            rec.view.total = progress.total_bytes;
+            if let Some(name) = progress.name {
+                rec.view.name = name;
+            }
+            rec.view.path = Some(output);
+        }
+    }
+    if let Some(view) = jobs_snapshot(&app).into_iter().find(|v| v.id == id) {
+        emit_view(&app, view);
+    }
+    spawn_torrent_monitor(app, id, job);
+    Ok(())
+}
+
+fn spawn_torrent_monitor(app: AppHandle, id: String, job: TorrentJob) {
+    tokio::spawn(async move {
+        let mut last_bytes = 0u64;
+        let mut last_time = Instant::now();
+
+        loop {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+
+            let exists = {
+                let st = app.state::<AppState>();
+                let jobs = st.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                jobs.contains_key(&id)
+            };
+            if !exists {
+                break;
+            }
+
+            let p = job.progress();
+            let now = Instant::now();
+            let dt = now.duration_since(last_time).as_secs_f64().max(0.001);
+            let speed = p.progress_bytes.saturating_sub(last_bytes) as f64 / dt;
+            last_bytes = p.progress_bytes;
+            last_time = now;
+
+            let finished = p.finished;
+            let errored = p.state == "error";
+            let path = job.output_path().to_string_lossy().into_owned();
+            let progress_bytes = p.progress_bytes;
+            let total_bytes = p.total_bytes;
+            let name = p.name.clone();
+            let error = p.error.clone();
+            let eta = if speed > 0.0 && total_bytes > progress_bytes {
+                Some((total_bytes - progress_bytes) as f64 / speed)
+            } else {
+                None
+            };
+
+            update_job(&app, &id, |rec| {
+                rec.view.downloaded = progress_bytes;
+                rec.view.total = total_bytes;
+                if let Some(name) = name {
+                    rec.view.name = name;
+                }
+                if let Some(err) = error {
+                    rec.view.error = Some(err);
+                }
+                if finished {
+                    rec.view.state = "completed".into();
+                    rec.view.speed_bps = 0.0;
+                    rec.view.eta_secs = None;
+                    rec.view.path = Some(path.clone());
+                } else if errored {
+                    rec.view.state = "error".into();
+                    rec.view.speed_bps = 0.0;
+                    rec.view.eta_secs = None;
+                } else {
+                    rec.view.speed_bps = speed;
+                    rec.view.eta_secs = eta;
+                    if rec.view.state != "paused" {
+                        rec.view.state = "downloading".into();
+                    }
+                }
+            });
+
+            if finished || errored {
+                break;
+            }
+        }
+    });
+}
+
+#[tauri::command]
+async fn add_download(
+    app: AppHandle,
+    url: String,
+    connections: Option<usize>,
+) -> Result<JobView, String> {
+    start_download(&app, url, connections).await
+}
+
+#[tauri::command]
+fn list_jobs(app: AppHandle) -> Vec<JobView> {
+    jobs_snapshot(&app)
+}
+
+#[tauri::command]
+async fn pause_job(app: AppHandle, id: String) -> Result<(), String> {
+    let (cancel, torrent) = {
+        let st = app.state::<AppState>();
+        let jobs = st.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let rec = jobs.get(&id).ok_or("no such job")?;
+        (rec.cancel.clone(), rec.torrent.clone())
+    };
+
+    if let Some(cancel) = &cancel {
+        cancel.cancel();
+    }
+    if let Some(torrent) = torrent {
+        torrent.pause().await.map_err(|e| e.to_string())?;
+    }
+
+    update_job(&app, &id, |rec| {
+        rec.view.state = "paused".into();
+        rec.view.speed_bps = 0.0;
+        rec.view.eta_secs = None;
+    });
+    Ok(())
+}
+
+#[tauri::command]
+async fn resume_job(app: AppHandle, id: String) -> Result<(), String> {
+    let (url, torrent, kind) = {
+        let st = app.state::<AppState>();
+        let jobs = st.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let rec = jobs.get(&id).ok_or("no such job")?;
+        (
+            rec.view.url.clone(),
+            rec.torrent.clone(),
+            rec.view.kind.clone(),
+        )
+    };
+
+    if let Some(torrent) = torrent {
+        torrent.resume().await.map_err(|e| e.to_string())?;
+        update_job(&app, &id, |rec| {
+            rec.view.state = "downloading".into();
+            rec.view.error = None;
+        });
+    } else if kind == "http" {
+        spawn_http(app.clone(), id, url);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn remove_job(app: AppHandle, id: String, delete_files: Option<bool>) -> Result<(), String> {
+    let record = {
+        let st = app.state::<AppState>();
+        let mut jobs = st.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        jobs.remove(&id)
+    };
+
+    if let Some(record) = record {
+        if let Some(cancel) = record.cancel {
+            cancel.cancel();
+        }
+        if let Some(torrent) = record.torrent {
+            let _ = torrent.remove(delete_files.unwrap_or(false)).await;
+        }
+        let _ = app.emit("job-removed", id);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn get_settings(app: AppHandle) -> Settings {
+    let st = app.state::<AppState>();
+    Settings {
+        download_dir: st.download_dir.to_string_lossy().into_owned(),
+        bridge_port: BRIDGE_PORT,
+        version: env!("CARGO_PKG_VERSION").to_string(),
+    }
+}
+
+#[tauri::command]
+fn open_folder(app: AppHandle, id: Option<String>) -> Result<(), String> {
+    let st = app.state::<AppState>();
+    let selected = id.and_then(|id| {
+        st.jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .and_then(|r| r.view.path.clone())
+    });
+    match selected {
+        Some(path) => reveal(Path::new(&path)),
+        None => reveal(&st.download_dir),
+    }
+}
+
+fn reveal(path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = std::process::Command::new("explorer");
+        if path.exists() {
+            cmd.arg(format!("/select,{}", path.display()));
+        } else if let Some(parent) = path.parent() {
+            cmd.arg(parent);
+        } else {
+            cmd.arg(path);
+        }
+        cmd.spawn().map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let target = if path.is_file() {
+            path.parent().unwrap_or(path)
+        } else {
+            path
+        };
+        std::process::Command::new("open")
+            .arg(target)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let target = if path.is_file() {
+            path.parent().unwrap_or(path)
+        } else {
+            path
+        };
+        std::process::Command::new("xdg-open")
+            .arg(target)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+}
+
+async fn bridge_health() -> &'static str {
+    "ok"
+}
+
+async fn bridge_add(
+    AxumState(app): AxumState<AppHandle>,
+    headers: HeaderMap,
+    Json(req): Json<AddRequest>,
+) -> AxumResponse {
+    if let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok()) {
+        let allowed = origin == "null"
+            || origin.contains("extension://")
+            || origin.starts_with("http://localhost")
+            || origin.starts_with("http://127.0.0.1");
+        if !allowed {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": "forbidden origin" })),
+            )
+                .into_response();
+        }
+    }
+
+    match start_download(&app, req.url, req.connections).await {
+        Ok(view) => (StatusCode::OK, Json(view)).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err })),
+        )
+            .into_response(),
+    }
+}
+
+fn spawn_bridge(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let cors = CorsLayer::new()
+            .allow_origin(Any)
+            .allow_methods(Any)
+            .allow_headers(Any);
+        let router = Router::new()
+            .route("/health", get(bridge_health))
+            .route("/add", post(bridge_add))
+            .layer(cors)
+            .with_state(app);
+
+        let listener = match tokio::net::TcpListener::bind(("127.0.0.1", BRIDGE_PORT)).await {
+            Ok(listener) => listener,
+            Err(err) => {
+                eprintln!("bridge: cannot bind 127.0.0.1:{BRIDGE_PORT}: {err}");
+                return;
+            }
+        };
+        if let Err(err) = axum::serve(listener, router).await {
+            eprintln!("bridge stopped: {err}");
+        }
+    });
+}
+
+fn main() {
+    tauri::Builder::default()
+        .setup(|app| {
+            let base = app
+                .path()
+                .download_dir()
+                .unwrap_or_else(|_| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+            let download_dir = base.join("Download Manager");
+            std::fs::create_dir_all(&download_dir)?;
+
+            let engine = Downloader::with_user_agent(USER_AGENT)?;
+            app.manage(AppState {
+                engine,
+                jobs: Mutex::new(HashMap::new()),
+                next_id: AtomicU64::new(1),
+                download_dir: download_dir.clone(),
+                torrent_dir: download_dir,
+                torrent_engine: Arc::new(tokio::sync::OnceCell::new()),
+            });
+
+            spawn_bridge(app.handle().clone());
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            add_download,
+            list_jobs,
+            pause_job,
+            resume_job,
+            remove_job,
+            get_settings,
+            open_folder
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running the download manager");
+}

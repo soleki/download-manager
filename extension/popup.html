@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Download Manager</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <header>
+      <div class="logo">↓</div>
+      <div class="title">
+        <h1>Download Manager</h1>
+        <p id="tab-url">…</p>
+      </div>
+    </header>
+
+    <section class="send-row">
+      <button id="send-page" class="primary">Send this page</button>
+      <span id="status" class="status"></span>
+    </section>
+
+    <h2>Media on this page</h2>
+    <ul id="media" class="media">
+      <li class="none">Scanning…</li>
+    </ul>
+
+    <footer>
+      <label class="field">
+        <span>Bridge port</span>
+        <input id="port" type="number" min="1" max="65535" value="6801" />
+      </label>
+
+      <label class="check">
+        <input id="intercept" type="checkbox" />
+        <span>Take over browser downloads</span>
+      </label>
+
+      <p class="hint">
+        Start the desktop app first. The extension listens on
+        <code>127.0.0.1</code> only.
+      </p>
+    </footer>
+
+    <script src="popup.js"></script>
+  </body>
+</html>

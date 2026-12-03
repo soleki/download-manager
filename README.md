@@ -8,19 +8,27 @@ pause/resume, browser integration, and site-specific importers.
 **Milestone 1 — download engine: done.** A standalone, UI-agnostic crate
 (`crates/dm-engine`) that does segmented HTTP(S) downloads with resumable state.
 
+**Milestone 2 — desktop app + torrents: done.** A Tauri v2 app with a dark UI,
+pause/resume/remove, and torrent/magnet support via `dm-torrent`.
+
+**Milestone 3 — browser extension: done.** One Chromium build (Chrome, Edge,
+Brave, Opera, Vivaldi, Arc) and one Firefox build, sharing a loopback HTTP
+bridge with the app.
+
 ## Architecture
 
 | Crate | Responsibility |
 |---|---|
 | `dm-engine` | Segmented HTTP(S) engine: parallel connections, Range requests, retry/backoff, pause/resume, rate limiting, SHA-256 verification. **Built.** |
+| `dm-torrent` | Torrent and magnet-link downloads via `librqbit` (DHT, trackers, pause/resume). **Built.** |
+| `app` | Tauri v2 desktop app: job manager, commands, UI, and local bridge. **Built.** |
+| `extension` | MV3 browser extension for Chromium + Firefox. **Built.** |
 | `dm-store` *(planned)* | SQLite persistence for the queue, jobs and history. |
-| `dm-server` *(planned)* | Local axum HTTP + WebSocket API used by the UI and browser extension. |
-| `dm-native-host` *(planned)* | Browser native-messaging bridge (stdio, length-prefixed JSON). |
+| `dm-server` *(planned)* | Standalone axum API, if the bridge outgrows the app. |
+| `dm-native-host` *(planned)* | Native-messaging bridge for environments where the HTTP bridge is blocked. |
 | `dm-media` *(planned)* | Media sniffing helpers, HLS/DASH (`m3u8`/`mpd`) parsing, yt-dlp bridge. |
 | `dm-telegram` *(planned)* | Telegram link resolver (public `t.me` links, no API key) and optional MTProto via `grammers`. |
 | `dm-mega` *(planned)* | MEGA public-link resolver + MEGA API client with client-side crypto. |
-| `app` *(planned)* | Tauri v2 desktop UI (React). |
-| `extension` *(planned)* | MV3 extension for Chrome/Edge/Brave + Firefox variant. |
 
 ## Engine usage
 
@@ -71,19 +79,44 @@ How resume works:
 ```sh
 cargo build
 cargo test -p dm-engine
+cargo clippy --workspace --all-targets -- -D warnings
 ```
+
+### Run the desktop app
+
+```sh
+cargo run -p download-manager
+```
+
+The debug binary is at `target/debug/download-manager.exe`. Downloads are saved
+to `%USERPROFILE%\Downloads\Download Manager` on Windows (the platform download
+folder on macOS/Linux). The app also opens a loopback bridge on
+`127.0.0.1:6801` for the browser extension.
+
+### Build the browser extension
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\extension\build.ps1 -Zip
+```
+
+This writes `extension/dist/chromium` and `extension/dist/firefox`, plus zip
+files. Load `dist/chromium` via *Load unpacked* in a Chromium browser, or
+`dist/firefox/manifest.json` via *Load Temporary Add-on* in Firefox. See
+[`extension/README.md`](extension/README.md) for details.
 
 ## Roadmap
 
 1. **Engine** — done.
-2. **Store + server + minimal UI** — queue, history, live progress.
-3. **Browser extension + native host** — intercept downloads, context menu,
-   media sniffing (`.mp4`, `.m3u8`, `.mpd`, images).
-4. **HLS/DASH** — segment reassembly for streams.
-5. **Telegram** — paste a `t.me/...` link, resolve public media over plain HTTPS
+2. **Desktop app** — queue, live progress, pause/resume, torrents — done.
+3. **Browser extension** — context menu, download takeover, media sniffing
+   (`.mp4`, `.m3u8`, `.mpd`, images) — done for Chromium + Firefox.
+4. **Persistence** — SQLite history/queue (`dm-store`).
+5. **HLS/DASH** — segment reassembly for streams (`dm-media`).
+6. **Telegram** — paste a `t.me/...` link, resolve public media over plain HTTPS
    (no API key); optional MTProto for private content.
-6. **MEGA** — public folder/file links, then full account login.
-7. **Polish** — scheduler, categories, clipboard capture, notifications.
+7. **MEGA** — public folder/file links, then full account login.
+8. **Polish** — scheduler, categories, clipboard capture, notifications,
+   Safari (requires Apple's extension converter).
 
 ## Notes
 

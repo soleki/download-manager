@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Download Manager</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <div class="app">
+      <header class="topbar">
+        <div class="brand">
+          <div class="logo">↓</div>
+          <div class="brand-text">
+            <h1>Download Manager</h1>
+            <p id="folder">Loading…</p>
+          </div>
+        </div>
+        <div class="top-actions">
+          <span class="pill" id="bridge">Bridge :6801</span>
+          <button id="open-folder" class="ghost" title="Open the downloads folder">
+            Open downloads
+          </button>
+        </div>
+      </header>
+
+      <section class="add">
+        <input
+          id="url"
+          type="text"
+          placeholder="Paste a URL, magnet link, or .torrent URL…"
+          autocomplete="off"
+          spellcheck="false"
+        />
+        <select id="connections" title="Parallel connections per file">
+          <option value="4">4 connections</option>
+          <option value="8" selected>8 connections</option>
+          <option value="16">16 connections</option>
+          <option value="32">32 connections</option>
+        </select>
+        <button id="add" class="primary">Download</button>
+      </section>
+
+      <section class="stats">
+        <div class="stat">
+          <span id="count-active">0</span>
+          <label>active</label>
+        </div>
+        <div class="stat">
+          <span id="count-done">0</span>
+          <label>completed</label>
+        </div>
+        <div class="stat wide">
+          <span id="total-speed">0 B/s</span>
+          <label>total speed</label>
+        </div>
+        <nav class="tabs" id="tabs">
+          <button data-filter="all" class="active">All</button>
+          <button data-filter="downloading">Downloading</button>
+          <button data-filter="paused">Paused</button>
+          <button data-filter="completed">Completed</button>
+          <button data-filter="torrent">Torrents</button>
+          <button data-filter="error">Failed</button>
+        </nav>
+      </section>
+
+      <main id="jobs" class="jobs"></main>
+
+      <div id="empty" class="empty">
+        <div class="empty-icon">⤓</div>
+        <h2>Nothing here yet</h2>
+        <p>Paste a link or magnet above. The browser extension can also send downloads here.</p>
+      </div>
+
+      <div id="toast" class="toast"></div>
+    </div>
+    <script src="main.js"></script>
+  </body>
+</html>
