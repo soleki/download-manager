@@ -20,6 +20,11 @@ bridge with the app.
 with IDM-style categories, plus a secured browser embedded in the app whose
 downloads are handed straight to the download engine.
 
+**Milestone 5 — browser-grade downloads: done.** Tabbed embedded browser,
+engine-level ad/popup blocking on Windows, an editable IDM-style confirmation
+dialog for every download, Telegram and MEGA link pickers, and native reveal
+in the file manager.
+
 ## Architecture
 
 | Crate | Responsibility |
@@ -32,8 +37,8 @@ downloads are handed straight to the download engine.
 | `dm-server` *(planned)* | Standalone axum API, if the bridge outgrows the app. |
 | `dm-native-host` *(planned)* | Native-messaging bridge for environments where the HTTP bridge is blocked. |
 | `dm-media` *(planned)* | Media sniffing helpers, HLS/DASH (`m3u8`/`mpd`) parsing, yt-dlp bridge. |
-| `dm-telegram` *(planned)* | Telegram link resolver (public `t.me` links, no API key) and optional MTProto via `grammers`. |
-| `dm-mega` *(planned)* | MEGA public-link resolver + MEGA API client with client-side crypto. |
+| `dm-telegram` | Telegram post/album resolver and downloader. Uses the `tdln` (TDL Next) binary for Telegram API access and supports multiple selected files. **Built.** |
+| `dm-mega` | MEGA public-link resolver + MEGA API client with client-side crypto, folder listing, and multi-file download. **Built.** |
 
 ## Engine usage
 
@@ -108,20 +113,69 @@ from the caller (app, extension, or browser), then the server's
 `Content-Disposition` filename (including RFC 5987 `filename*=charset'lang'value`),
 then the final URL. Server-provided names therefore win over random URL slugs.
 
-The **History** tab lists completed downloads with categories (video, audio,
-images, documents, archives, programs, torrents, other). Each row can open the
-file, reveal it in its folder, or remove it from history. History is stored as
-`history.json` beside `settings.json`, capped at 2000 entries, and updated as
-downloads finish.
+The app opens on a unified **History** list. Active downloads and completed
+files share one IDM-style table sorted oldest → newest, so new downloads appear
+at the bottom. Every row shows size, status, progress, time left, and a category
+(video, audio, image, document, compressed, program, torrent, other). Each row
+can open the file, reveal it in its folder, or remove it from history. History
+is stored as `history.json` beside `settings.json`, capped at 2000 entries, and
+updated as downloads finish.
 
-Click **Browse** to open the built-in browser. It is a normal Tauri webview
-restricted to `http(s)`, with popups denied and `target="_blank"` links kept in
-the same view. Downloads started there are cancelled in the webview and routed
-into the app engine (history source `browser`), so progress, resume, and the
-download folder all behave like any other job. The external page webview has no
-Tauri IPC capability; only the trusted browser chrome (`browser-chrome`) can
-call the app. Pages that require the browser's login cookies may still fail for
-authenticated downloads, because the engine fetches with its own HTTP client.
+Reveal uses the platform's native selection command: `explorer /select,` on
+Windows, `open -R` on macOS, and the first available of
+`nautilus --select`, `dolphin --select`, `thunar`, `nemo`, or `caja` on Linux.
+
+### Confirmation dialog
+
+Browser downloads, extension downloads, and Telegram/MEGA files first open a
+confirmation dialog with the download link, an editable filename, an editable
+**Category** (pre-filled from the file extension, e.g. `.rar`/`.zip`/`.7z` →
+**Compressed**), and an editable **Save to** folder with **Browse**. The engine
+starts only after **Start Download**; the chosen category is carried through to
+the history entry. Queued downloads are shown one at a time with a counter.
+
+### Built-in browser
+
+Click **Browse** to open the embedded browser. It supports multiple tabs: the
+tabs sit on the left, the **+** button follows the last tab (Brave-style), and
+the settings gear sits at the far right. **+** appends a new tab at the end of
+the strip. New tabs open on a blank page by default; set a home page (for
+example `https://google.com`) from the gear menu. Plain-text address-bar input
+searches Google.
+
+Downloads started in the browser are cancelled in the webview and routed into
+the app engine (history source `browser`), so progress, resume, and the chosen
+folder behave like any other job. The external page webviews have no Tauri IPC
+capability; only the trusted browser chrome (`browser-chrome`) can call the app.
+Pages that require the browser's login cookies may still fail for authenticated
+downloads, because the engine fetches with its own HTTP client.
+
+#### Ad and popup blocking
+
+On Windows, each browser tab installs a WebView2 `WebResourceRequested` filter
+that answers blocked requests with an empty `204`, plus a
+`NewWindowRequested` handler that only promotes user-initiated http(s) popups to
+an app tab and silently drops scripted popups. A cosmetic CSS/JS filter runs on
+every platform. Top-level navigations are only blocked when the host itself is
+on the blocklist, so tracking parameters such as `utm_source` never take down a
+normal page.
+
+macOS and Linux currently get cosmetic filtering and host-level navigation
+blocking only; WKWebView/WebKitGTK do not expose the same request interception
+through Tauri. This is a platform limitation, not a missing URL list.
+
+### Telegram and MEGA links
+
+Pasting a `t.me/...` or `mega.nz/...` link into the app, the address bar, or a
+browser download diverts to a picker instead of starting a download. The picker
+lists the files found in the link, lets you select which ones to fetch, and
+chooses one destination folder. Completed files are added to History with source
+`telegram` or `mega`.
+
+Telegram support uses the `tdln` (TDL Next) binary: put `tdln.exe` on `PATH` or
+in `telegram download/`, and use the Telegram login commands for private
+content. Public MEGA file and folder links work without an account.
+
 
 The app also opens a loopback bridge on `127.0.0.1:6801` for the browser
 extension:
@@ -130,7 +184,7 @@ extension:
 |---|---|
 | `GET /health` | Liveness check, returns `ok`. |
 | `GET /jobs` | Snapshot of the current queue (debugging/tooling). |
-| `POST /add` | Add a download: `{ "url": "...", "connections": 8, "filename": "optional" }`. |
+| `POST /add` | Queue a download for the confirmation dialog: `{ "url": "...", "connections": 8, "filename": "optional" }`. Telegram/MEGA links open their picker instead. |
 
 The optional `filename` is only used for a name the browser derived from the
 server; the engine still fills in a missing extension and falls back to
@@ -161,9 +215,9 @@ files. Load `dist/chromium` via *Load unpacked* in a Chromium browser, or
 5. **Persistence** — SQLite queue/history (`dm-store`) for very large
    histories; the current JSON store is capped and survives restarts.
 6. **HLS/DASH** — segment reassembly for streams (`dm-media`).
-7. **Telegram** — paste a `t.me/...` link, resolve public media over plain HTTPS
-   (no API key); optional MTProto for private content.
-8. **MEGA** — public folder/file links, then full account login.
+7. **Telegram** — done: `t.me/...` links open a file picker and download through
+   `tdln`.
+8. **MEGA** — done: public file/folder links open a picker with multi-select.
 9. **Polish** — scheduler, clipboard capture, notifications, Safari (requires
    Apple's extension converter).
 
@@ -171,6 +225,9 @@ files. Load `dist/chromium` via *Load unpacked* in a Chromium browser, or
 
 - Downloading DRM-protected content (Netflix, Prime, Spotify, …) is out of scope:
   it is encrypted by design and will not be bypassed.
-- Telegram link resolution needs no API credentials for public channels. The
-  MTProto client (private chats, saved messages) is optional and needs an
-  `api_id`/`api_hash` from <https://my.telegram.org>.
+- Telegram support requires the `tdln` binary; public MEGA links need no
+  account. Telegram downloads use `tdln` rather than the HTTP engine, so they do
+  not support segmented resume inside the app (the picker reports completion and
+  adds the files to History).
+- Telegram media extraction relies on `tdln` chat export. Files that expose no
+  direct URL and no `tdln` login are skipped rather than guessed.

@@ -73,8 +73,10 @@
       <section class="toolbar">
         <div class="toolbar-left">
           <nav class="segmented" id="views" aria-label="Switch view">
-            <button data-view="downloads" class="active">Downloads</button>
-            <button data-view="history">History</button>
+            <button data-view="all">All Downloads</button>
+            <button data-view="active">Active</button>
+            <button data-view="completed">Completed</button>
+            <button data-view="history" class="active">History</button>
           </nav>
           <div class="stats" id="download-stats">
             <div class="stat">
@@ -95,7 +97,7 @@
 
         <nav class="tabs" id="tabs" aria-label="Filter downloads">
           <button data-filter="all" class="active">All</button>
-          <button data-filter="downloading">Active</button>
+          <button data-filter="downloading">Downloading</button>
           <button data-filter="paused">Paused</button>
           <button data-filter="completed">Completed</button>
           <button data-filter="torrent">Torrents</button>
@@ -105,20 +107,20 @@
         <button id="clear-history" class="ghost danger" hidden>Clear history</button>
       </section>
 
-      <nav class="tabs category-bar" id="history-tabs" aria-label="Filter history" hidden>
+      <nav class="tabs category-bar" id="category-tabs" aria-label="Filter by category">
         <button data-category="all" class="active">All</button>
         <button data-category="video">Video</button>
         <button data-category="audio">Audio</button>
         <button data-category="image">Images</button>
         <button data-category="document">Documents</button>
-        <button data-category="archive">Archives</button>
+        <button data-category="archive">Compressed</button>
         <button data-category="program">Programs</button>
         <button data-category="torrent">Torrents</button>
         <button data-category="other">Other</button>
       </nav>
 
-      <main id="jobs" class="jobs" aria-live="polite"></main>
-      <main id="history" class="jobs history-list" aria-live="polite" hidden></main>
+      <main id="jobs" class="jobs" aria-live="polite" hidden></main>
+      <main id="history" class="jobs history-list" aria-live="polite"></main>
 
       <div id="empty" class="empty" hidden>
         <div class="empty-icon" aria-hidden="true">

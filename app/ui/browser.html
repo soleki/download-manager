@@ -7,47 +7,87 @@
     <link rel="stylesheet" href="browser.css" />
   </head>
   <body>
-    <form class="bar" id="nav" autocomplete="off">
-      <button class="nav-btn" type="button" id="back" title="Back" aria-label="Back">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
-          stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6" /></svg>
-      </button>
-      <button class="nav-btn" type="button" id="forward" title="Forward" aria-label="Forward">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
-          stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6" /></svg>
-      </button>
-      <button class="nav-btn" type="button" id="reload" title="Reload" aria-label="Reload">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
-          stroke-linecap="round" stroke-linejoin="round">
-          <path d="M21 12a9 9 0 1 1-2.64-6.36" /><path d="M21 3v6h-6" />
-        </svg>
-      </button>
-      <button class="nav-btn" type="button" id="home" title="Home" aria-label="Home">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
-          stroke-linecap="round" stroke-linejoin="round">
-          <path d="m3 11 9-8 9 8" /><path d="M5 10v10h14V10" />
-        </svg>
-      </button>
-
-      <div class="address">
-        <span class="shield" title="Secure browser: downloads are routed into the app" aria-hidden="true">
+    <div class="chrome">
+      <div class="tabstrip">
+        <div class="tabs" id="tabs" role="tablist" aria-label="Open tabs"></div>
+        <button id="new-tab" class="tab-btn" type="button" title="New tab (Ctrl+T)" aria-label="New tab">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+            stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14" /><path d="M5 12h14" /></svg>
+        </button>
+        <div class="tab-spacer"></div>
+        <button id="settings-toggle" class="tab-btn" type="button" title="Browser settings"
+          aria-label="Browser settings">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"
             stroke-linecap="round" stroke-linejoin="round">
-            <path d="M12 3 5 6v5c0 4.6 3 8.2 7 10 4-1.8 7-5.4 7-10V6l-7-3Z" />
-            <path d="m9 12 2 2 4-4" />
+            <circle cx="12" cy="12" r="3" />
+            <path d="M19.4 15a1.7 1.7 0 0 0 .34 1.88l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.88-.34 1.7 1.7 0 0 0-1.03 1.56V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 8.9 19.3a1.7 1.7 0 0 0-1.88.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.7 15a1.7 1.7 0 0 0-1.56-1.03H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.7 8.9a1.7 1.7 0 0 0-.34-1.88l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6h.09A1.7 1.7 0 0 0 10.1 3.04V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1.03 1.56 1.7 1.7 0 0 0 1.88-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9v.09a1.7 1.7 0 0 0 1.56 1.01H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1Z" />
           </svg>
-        </span>
-        <input
-          id="address"
-          type="text"
-          placeholder="Search DuckDuckGo or enter an address"
-          spellcheck="false"
-          aria-label="Address"
-        />
+        </button>
       </div>
 
-      <button class="go" type="submit" id="go">Go</button>
-    </form>
+      <form class="bar" id="nav" autocomplete="off">
+        <button class="nav-btn" type="button" id="back" title="Back" aria-label="Back">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+            stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6" /></svg>
+        </button>
+        <button class="nav-btn" type="button" id="forward" title="Forward" aria-label="Forward">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+            stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6" /></svg>
+        </button>
+        <button class="nav-btn" type="button" id="reload" title="Reload" aria-label="Reload">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+            stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12a9 9 0 1 1-2.64-6.36" /><path d="M21 3v6h-6" />
+          </svg>
+        </button>
+        <button class="nav-btn" type="button" id="home" title="Home" aria-label="Home">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+            stroke-linecap="round" stroke-linejoin="round">
+            <path d="m3 11 9-8 9 8" /><path d="M5 10v10h14V10" />
+          </svg>
+        </button>
+
+        <div class="address">
+          <span class="shield" title="Ads and trackers are blocked" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"
+              stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 3 5 6v5c0 4.6 3 8.2 7 10 4-1.8 7-5.4 7-10V6l-7-3Z" />
+              <path d="m9 12 2 2 4-4" />
+            </svg>
+          </span>
+          <input
+            id="address"
+            type="text"
+            placeholder="Search Google or enter an address"
+            spellcheck="false"
+            aria-label="Address"
+          />
+        </div>
+
+        <button class="go" type="submit" id="go">Go</button>
+      </form>
+
+      <form class="bar settings-bar" id="settings" autocomplete="off" hidden>
+        <span class="settings-label">Home page</span>
+        <div class="address">
+          <span class="shield" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"
+              stroke-linecap="round" stroke-linejoin="round">
+              <path d="m3 11 9-8 9 8" /><path d="M5 10v10h14V10" />
+            </svg>
+          </span>
+          <input
+            id="home-input"
+            type="text"
+            placeholder="Blank new tab, or e.g. https://google.com"
+            spellcheck="false"
+            aria-label="Home page"
+          />
+        </div>
+        <button class="go" type="submit" id="home-save">Save</button>
+        <button class="ghost" type="button" id="home-cancel">Cancel</button>
+      </form>
+    </div>
     <script src="browser.js"></script>
   </body>
 </html>

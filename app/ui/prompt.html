@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Download</title>
+    <link rel="stylesheet" href="prompt.css" />
+  </head>
+  <body>
+    <main class="dialog">
+      <header class="head">
+        <div class="icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+            stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 3v12" />
+            <path d="m7 10 5 5 5-5" />
+            <path d="M4 19h16" />
+          </svg>
+        </div>
+        <div class="titles">
+          <h1>Start download?</h1>
+          <p id="source">Download Manager</p>
+        </div>
+        <span id="counter" class="counter" hidden></span>
+      </header>
+
+      <form id="form" class="fields" autocomplete="off">
+        <div class="field">
+          <label for="filename">File name</label>
+          <input
+            id="filename"
+            type="text"
+            placeholder="Automatic (server filename)"
+            spellcheck="false"
+          />
+        </div>
+
+        <div class="field">
+          <label>Download link</label>
+          <div id="url" class="readonly" tabindex="0"></div>
+        </div>
+
+        <div class="field category-field">
+          <label for="category">Category</label>
+          <select id="category" class="badge" data-category="other">
+            <option value="video">Video</option>
+            <option value="audio">Audio</option>
+            <option value="image">Image</option>
+            <option value="document">Document</option>
+            <option value="archive">Compressed</option>
+            <option value="program">Program</option>
+            <option value="torrent">Torrent</option>
+            <option value="other">Other</option>
+          </select>
+        </div>
+
+        <div class="field">
+          <label for="folder">Save to</label>
+          <div class="folder-row">
+            <input id="folder" type="text" spellcheck="false" />
+            <button id="browse" class="ghost" type="button">Browse…</button>
+          </div>
+        </div>
+
+        <p id="error" class="error" hidden></p>
+      </form>
+
+      <footer class="actions">
+        <button id="cancel" class="ghost" type="button">Cancel</button>
+        <button id="start" class="primary" type="button">Start Download</button>
+      </footer>
+    </main>
+    <script src="prompt.js"></script>
+  </body>
+</html>

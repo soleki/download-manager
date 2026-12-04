@@ -62,7 +62,12 @@ Firefox build with signing disabled (Developer Edition / Nightly with
 - **Right-click menu** — *Download with Download Manager* on a link, video,
   audio, or image.
 - **Take over browser downloads** — toggle in the popup. When enabled, browser
-  downloads are cancelled and re-sent to the app.
+  downloads are cancelled and re-sent to the app. Every takeover opens the
+  app's IDM-style confirmation dialog (link, filename, category, save folder)
+  before the engine starts; nothing is written until you press **Start
+  Download**.
+- **Telegram and MEGA links** — forwarding a `t.me/...` or `mega.nz/...` link
+  opens the app's file picker instead of a plain download.
 - **Bridge port** — must match the app's bridge port (default `6801`).
 
 Magnet links and `.torrent` URLs can be pasted straight into the desktop app;
@@ -84,7 +89,9 @@ it is omitted and the app probes the server itself.
 
 The desktop app serves this on a loopback-only HTTP server with permissive CORS,
 so the same code path works in Chromium and Firefox without native messaging.
-Requests from non-extension web origins are rejected with `403`.
+Requests from non-extension web origins are rejected with `403`. A successful
+`POST /add` now queues the download and returns nothing until the user confirms
+it in the app dialog.
 
 ## Troubleshooting
 

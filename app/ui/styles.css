@@ -603,6 +603,56 @@ select:focus-visible {
   display: none;
 }
 
+.meta-size {
+  font-family: ui-monospace, "SFMono-Regular", "Cascadia Code", Consolas, monospace;
+  min-width: 120px;
+}
+
+.meta-status {
+  text-transform: capitalize;
+  font-weight: 500;
+}
+
+.meta-status.downloading,
+.meta-status.starting,
+.meta-status.initializing {
+  color: var(--accent);
+}
+
+.meta-status.completed {
+  color: var(--green);
+}
+
+.meta-status.paused {
+  color: var(--amber);
+}
+
+.meta-status.error {
+  color: var(--red);
+}
+
+.meta-timeleft {
+  color: var(--text-soft);
+  min-width: 100px;
+}
+
+.meta-speed {
+  font-family: ui-monospace, "SFMono-Regular", "Cascadia Code", Consolas, monospace;
+  color: var(--accent);
+  min-width: 80px;
+}
+
+.meta-date {
+  color: var(--text-soft);
+  min-width: 130px;
+}
+
+.meta-source {
+  color: var(--muted);
+  text-transform: capitalize;
+  min-width: 80px;
+}
+
 .meta-error {
   color: var(--red);
   max-width: 52ch;

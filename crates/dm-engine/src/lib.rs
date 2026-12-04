@@ -30,6 +30,8 @@ pub mod rate;
 pub mod state;
 pub mod util;
 
-pub use downloader::{plan_segments, DownloadOptions, DownloadOutcome, Downloader, Progress};
+pub use downloader::{
+    plan_segments, resolve_special_url, DownloadOptions, DownloadOutcome, Downloader, Progress,
+};
 pub use error::{Error, Result};
 pub use probe::RemoteInfo;

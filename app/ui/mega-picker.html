@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Mega Download</title>
+    <link rel="stylesheet" href="mega-picker.css" />
+  </head>
+  <body>
+    <main class="dialog">
+      <header class="head">
+        <div class="icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+            stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+            <polyline points="17 8 12 3 7 8"/>
+            <line x1="12" y1="3" x2="12" y2="15"/>
+          </svg>
+        </div>
+        <div class="titles">
+          <h1>Mega Files</h1>
+          <p id="source-info">Select files to download</p>
+        </div>
+        <span id="counter" class="counter" hidden></span>
+      </header>
+
+      <div class="files-container" id="files-container">
+        <div class="toolbar">
+          <div class="selection-info" id="selection-info">0 of 0 files selected</div>
+          <div class="toolbar-actions">
+            <button id="select-all" class="ghost" type="button">Select All</button>
+            <button id="deselect-all" class="ghost" type="button">Deselect All</button>
+            <button id="show-folders" class="ghost" type="button">Show Folders</button>
+          </div>
+        </div>
+
+        <ul class="file-list" id="file-list" role="listbox" aria-label="Mega files"></ul>
+      </div>
+
+      <div class="field folder-field">
+        <label for="folder">Save to</label>
+        <div class="folder-row">
+          <input id="folder" type="text" spellcheck="false" />
+          <button id="browse" class="ghost" type="button">Browse…</button>
+        </div>
+      </div>
+
+      <p id="error" class="error" hidden></p>
+
+      <footer class="actions">
+        <button id="cancel" class="ghost" type="button">Cancel</button>
+        <button id="start" class="primary" type="button">Download Selected</button>
+      </footer>
+    </main>
+    <script src="mega-picker.js"></script>
+  </body>
+</html>

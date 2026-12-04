@@ -1,7 +1,7 @@
 {
   "identifier": "default",
-  "description": "Capability for the main window and the trusted browser chrome. The external browser page webview is intentionally excluded so remote content cannot call app commands.",
-  "windows": ["main"],
-  "webviews": ["main", "browser-chrome"],
+  "description": "Capability for the main window, the trusted browser chrome, and the download confirmation dialog. The external browser page webviews are intentionally excluded so remote content cannot call app commands.",
+  "windows": ["main", "download-prompt", "telegram-picker", "mega-picker"],
+  "webviews": ["main", "browser-chrome", "download-prompt", "telegram-picker", "mega-picker"],
   "permissions": ["core:default", "dialog:default"]
 }

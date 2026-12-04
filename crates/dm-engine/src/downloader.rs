@@ -82,6 +82,132 @@ pub enum DownloadOutcome {
     },
 }
 
+/// Special handling for known file hosters that require extra steps.
+/// Returns a processed URL that can be downloaded directly.
+pub async fn resolve_special_url(client: &Client, url: &str) -> Result<String> {
+    let parsed = Url::parse(url)?;
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+
+    // Telegram (t.me, telegram.me, web.telegram.org)
+    if host.ends_with("t.me") || host.ends_with("telegram.me") || host.ends_with("web.telegram.org")
+    {
+        // For t.me/message links, try to extract the actual media URL
+        let media_url = extract_telegram_media_url(client, url).await?;
+        if let Some(m) = media_url {
+            return Ok(m);
+        }
+        // Fallback: follow redirects
+        let resp = client.get(url).send().await?;
+        let final_url = resp.url().to_string();
+        if final_url != url {
+            return Ok(final_url);
+        }
+    }
+
+    // Mega (mega.nz, mega.co.nz)
+    if host.ends_with("mega.nz") || host.ends_with("mega.co.nz") {
+        // Try to extract file download URL using Mega's web API
+        let mega_url = extract_mega_download_url(client, url).await?;
+        if let Some(m) = mega_url {
+            return Ok(m);
+        }
+        // Fallback: follow redirects
+        let resp = client.get(url).send().await?;
+        let final_url = resp.url().to_string();
+        if final_url != url {
+            return Ok(final_url);
+        }
+    }
+
+    Ok(url.to_string())
+}
+
+/// Try to extract the actual media file URL from a Telegram message link
+async fn extract_telegram_media_url(client: &Client, url: &str) -> Result<Option<String>> {
+    // Fetch the message page HTML
+    let resp = client.get(url).send().await?;
+    let html = resp.text().await?;
+
+    // Look for the actual media/video URL in the HTML using simple string search
+    // Telegram web pages embed the media URL in various ways
+    let search_patterns = [
+        r#"data-video-url=""#,
+        r#"data-audio-url=""#,
+        r#"data-document-url=""#,
+        r#"href=""#,
+        r#"src=""#,
+        r#"content=""#,
+    ];
+
+    for pattern in search_patterns {
+        let mut start = 0;
+        while let Some(pos) = html[start..].find(pattern) {
+            let actual_pos = start + pos + pattern.len();
+            let remaining = &html[actual_pos..];
+
+            // Find the end quote
+            if let Some(end) = remaining.find('"') {
+                let candidate = &remaining[..end];
+                if candidate.starts_with("http")
+                    && (candidate.contains(".mp4")
+                        || candidate.contains(".webm")
+                        || candidate.contains(".mkv")
+                        || candidate.contains(".mp3")
+                        || candidate.contains(".m4a")
+                        || candidate.contains(".flac")
+                        || candidate.contains(".zip")
+                        || candidate.contains(".rar")
+                        || candidate.contains(".7z"))
+                {
+                    return Ok(Some(candidate.to_string()));
+                }
+            }
+            start = actual_pos + 1;
+        }
+    }
+
+    Ok(None)
+}
+
+/// Try to extract a direct download URL from a Mega link
+async fn extract_mega_download_url(_client: &Client, url: &str) -> Result<Option<String>> {
+    // Mega links can be:
+    // - File: https://mega.nz/file/FILEID#KEY
+    // - Folder: https://mega.nz/folder/FOLDERID#KEY
+    // - Old format: https://mega.co.nz/#!FILEID!KEY
+
+    let parsed = Url::parse(url)?;
+    let path = parsed.path();
+    let fragment = parsed.fragment().unwrap_or("");
+
+    // Check if it's a file link with a key
+    if path.contains("/file/") && !fragment.is_empty() {
+        let file_id = path
+            .split("/file/")
+            .nth(1)
+            .and_then(|s| s.split('/').next())
+            .ok_or_else(|| crate::error::Error::Other("Invalid Mega file URL".into()))?;
+        let download_url = format!("https://mega.nz/file/{}/download?key={}", file_id, fragment);
+        return Ok(Some(download_url));
+    }
+
+    // Old format: /#!FILEID!KEY
+    if path == "/#!" || path.starts_with("/#!") {
+        let parts: Vec<&str> = path.split('!').collect();
+        if parts.len() >= 3 {
+            let file_id = parts[1];
+            let key = parts[2];
+            let download_url = format!("https://mega.nz/file/{}/download?key={}", file_id, key);
+            return Ok(Some(download_url));
+        }
+    }
+
+    // For folder links, we can't easily download individual files without the Mega API
+    // The user would need to use the browser extension or Mega's web interface
+
+    Ok(None)
+}
+
 #[derive(Debug)]
 struct Segment {
     start: u64,
@@ -177,7 +303,7 @@ impl StateTemplate {
 /// The download engine. Cheap to clone; the inner HTTP client is shared.
 #[derive(Clone)]
 pub struct Downloader {
-    client: Client,
+    pub client: Client,
 }
 
 impl Downloader {

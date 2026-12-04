@@ -1,8 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod adblock;
 mod history;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -14,13 +15,16 @@ use axum::response::{IntoResponse, Response as AxumResponse};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use dm_engine::{DownloadOptions, DownloadOutcome, Downloader, Progress as HttpProgress};
+use dm_mega::{MegaDownloadOptions, MegaDownloader, MegaFile};
+use dm_telegram::{TelegramDownloadOptions, TelegramDownloader, TelegramMediaFile};
 use dm_torrent::{TorrentEngine, TorrentJob};
 use history::HistoryEntry;
 use serde::{Deserialize, Serialize};
-use tauri::webview::{DownloadEvent, NewWindowResponse, PageLoadEvent, WebviewBuilder};
+use tauri::webview::{DownloadEvent, PageLoadEvent, WebviewBuilder};
 use tauri::window::WindowBuilder;
 use tauri::{
-    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, Window, WindowEvent,
+    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindowBuilder,
+    Window, WindowEvent,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -43,6 +47,21 @@ struct AppState {
     history: Mutex<Vec<HistoryEntry>>,
     history_path: PathBuf,
     torrent_engine: Arc<tokio::sync::OnceCell<TorrentEngine>>,
+    browser_home: Mutex<Option<String>>,
+    browser: Mutex<BrowserState>,
+    pending: Mutex<VecDeque<PendingDownload>>,
+    pending_seq: AtomicU64,
+    telegram_downloader: Arc<tokio::sync::OnceCell<TelegramDownloader>>,
+    mega_downloader: Arc<tokio::sync::OnceCell<MegaDownloader>>,
+    telegram_auth: Arc<Mutex<Option<TelegramAuthState>>>,
+    telegram_temp_dir: Arc<Mutex<Option<PathBuf>>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TelegramAuthState {
+    is_logged_in: bool,
+    phone_number: Option<String>,
+    namespace: String,
 }
 
 struct JobRecord {
@@ -50,6 +69,8 @@ struct JobRecord {
     connections: usize,
     filename: Option<String>,
     source: String,
+    dest_dir: Option<PathBuf>,
+    category: Option<String>,
     cancel: Option<CancellationToken>,
     torrent: Option<TorrentJob>,
 }
@@ -68,12 +89,14 @@ struct JobView {
     eta_secs: Option<f64>,
     error: Option<String>,
     path: Option<String>,
+    started_at: u64,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Settings {
     download_dir: String,
+    browser_home: String,
     bridge_port: u16,
     version: String,
 }
@@ -82,6 +105,65 @@ struct Settings {
 struct StoredSettings {
     #[serde(default)]
     download_dir: Option<String>,
+    #[serde(default)]
+    browser_home: Option<String>,
+}
+
+/// State for the multi-tab browser. Tab webviews are labelled
+/// `browser-page-{id}` and the trusted chrome is `browser-chrome`.
+#[derive(Default)]
+struct BrowserState {
+    tabs: Vec<TabInfo>,
+    active: Option<String>,
+    counter: u64,
+}
+
+#[derive(Clone)]
+struct TabInfo {
+    id: String,
+    title: String,
+    url: String,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TabView {
+    id: String,
+    title: String,
+    url: String,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TabsView {
+    tabs: Vec<TabView>,
+    active: Option<String>,
+}
+
+/// A download waiting for the IDM-style confirmation dialog.
+#[derive(Clone)]
+struct PendingDownload {
+    id: String,
+    url: String,
+    filename: Option<String>,
+    connections: Option<usize>,
+    source: String,
+    dest_dir: PathBuf,
+    category: String,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PendingView {
+    id: String,
+    url: String,
+    filename: String,
+    category: String,
+    category_label: String,
+    dest_dir: String,
+    source: String,
+    index: usize,
+    total: usize,
 }
 
 fn current_download_dir(app: &AppHandle) -> PathBuf {
@@ -94,11 +176,34 @@ fn current_download_dir(app: &AppHandle) -> PathBuf {
     dir
 }
 
+fn current_browser_home(app: &AppHandle) -> Option<String> {
+    let st = app.state::<AppState>();
+    let home = st
+        .browser_home
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    home.filter(|value| !value.trim().is_empty())
+}
+
 fn settings_payload(app: &AppHandle) -> Settings {
     Settings {
         download_dir: current_download_dir(app).to_string_lossy().into_owned(),
+        browser_home: current_browser_home(app).unwrap_or_default(),
         bridge_port: BRIDGE_PORT,
         version: env!("CARGO_PKG_VERSION").to_string(),
+    }
+}
+
+/// Persist every user setting in one place so changing one never clears another.
+fn persist_settings(app: &AppHandle) {
+    let stored = StoredSettings {
+        download_dir: Some(current_download_dir(app).to_string_lossy().into_owned()),
+        browser_home: current_browser_home(app),
+    };
+    if let Ok(json) = serde_json::to_string_pretty(&stored) {
+        let st = app.state::<AppState>();
+        let _ = std::fs::write(&st.settings_path, json);
     }
 }
 
@@ -167,11 +272,15 @@ fn now_millis() -> u128 {
 
 /// Persist a completed job in the history file and notify the UI.
 fn record_completion(app: &AppHandle, id: &str, bytes: u64, sha256: Option<String>) {
-    let (view, source) = {
+    let (view, source, category) = {
         let st = app.state::<AppState>();
         let jobs = st.jobs.lock().unwrap_or_else(|e| e.into_inner());
         match jobs.get(id) {
-            Some(record) => (record.view.clone(), record.source.clone()),
+            Some(record) => (
+                record.view.clone(),
+                record.source.clone(),
+                record.category.clone(),
+            ),
             None => return,
         }
     };
@@ -185,11 +294,44 @@ fn record_completion(app: &AppHandle, id: &str, bytes: u64, sha256: Option<Strin
         url: view.url.clone(),
         path,
         kind: view.kind.clone(),
-        category: history::category_for(&view.name, &view.kind),
+        category: category
+            .or_else(|| Some(history::category_for(&view.name, &view.kind)))
+            .unwrap_or_else(|| "other".to_string()),
         size: bytes,
         sha256,
         completed_at: now_secs(),
         source,
+    };
+
+    {
+        let st = app.state::<AppState>();
+        let mut entries = st.history.lock().unwrap_or_else(|e| e.into_inner());
+        history::record(&mut entries, entry);
+        history::save(&st.history_path, &entries);
+    }
+    let _ = app.emit("history-updated", ());
+}
+
+/// Record a file that a service-specific downloader (Telegram/Mega) wrote
+/// directly to disk, so it appears in the same History list as engine jobs.
+fn record_direct_download(app: &AppHandle, path: &Path, url: &str, source: &str) {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("download")
+        .to_string();
+    let size = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+    let entry = HistoryEntry {
+        id: format!("{}-{}", now_millis(), path.display()),
+        name: name.clone(),
+        url: url.to_string(),
+        path: path.to_string_lossy().into_owned(),
+        kind: "http".to_string(),
+        category: history::category_for(&name, "http"),
+        size,
+        sha256: None,
+        completed_at: now_secs(),
+        source: source.to_string(),
     };
 
     {
@@ -209,12 +351,60 @@ fn is_torrent(url: &str) -> bool {
         || lower.contains(".torrent#")
 }
 
+fn host_matches(host: &str, domain: &str) -> bool {
+    host == domain || host.ends_with(&format!(".{domain}"))
+}
+
+/// A Telegram post link that can be resolved by the tdln picker.
+fn is_telegram_link(url: &str) -> bool {
+    let Ok(parsed) = tauri::Url::parse(url) else {
+        return false;
+    };
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    if !(host_matches(&host, "t.me") || host_matches(&host, "telegram.me")) {
+        return false;
+    }
+    parsed
+        .path_segments()
+        .map(|segments| segments.filter(|part| !part.is_empty()).count() >= 2)
+        .unwrap_or(false)
+}
+
+/// A Mega public file or folder link.
+fn is_mega_link(url: &str) -> bool {
+    let Ok(parsed) = tauri::Url::parse(url) else {
+        return false;
+    };
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    if !(host_matches(&host, "mega.nz") || host_matches(&host, "mega.co.nz")) {
+        return false;
+    }
+    let path = parsed.path();
+    path.starts_with("/file/")
+        || path.starts_with("/folder/")
+        || parsed
+            .fragment()
+            .map(|f| f.starts_with('!'))
+            .unwrap_or(false)
+}
+
+fn normalize_category(value: &str) -> Option<String> {
+    match value {
+        "video" | "audio" | "image" | "document" | "archive" | "program" | "torrent" | "other" => {
+            Some(value.to_string())
+        }
+        _ => None,
+    }
+}
+
 async fn start_download(
     app: &AppHandle,
     url: String,
     connections: Option<usize>,
     filename: Option<String>,
     source: &str,
+    dest_dir: Option<PathBuf>,
+    category: Option<String>,
 ) -> Result<JobView, String> {
     let url = url.trim().to_string();
     if url.is_empty() {
@@ -228,6 +418,13 @@ async fn start_download(
         return Err("Only http(s) URLs and magnet links are supported".into());
     }
 
+    // Check if it's a Telegram URL - use tdln-based downloader
+    let lower = url.to_ascii_lowercase();
+    let is_telegram = lower.starts_with("https://t.me/")
+        || lower.starts_with("http://t.me/")
+        || lower.starts_with("https://telegram.me/")
+        || lower.starts_with("http://telegram.me/");
+
     let filename = filename
         .as_deref()
         .map(dm_engine::util::sanitize_filename)
@@ -238,12 +435,21 @@ async fn start_download(
         st.next_id.fetch_add(1, Ordering::SeqCst).to_string()
     };
     let torrent = is_torrent(&url);
+    let is_telegram_url = is_telegram && !torrent;
+
     let record = JobRecord {
         view: JobView {
             id: id.clone(),
             url: url.clone(),
             name: filename.clone().unwrap_or_else(|| display_name(&url)),
-            kind: if torrent { "torrent" } else { "http" }.to_string(),
+            kind: if torrent {
+                "torrent"
+            } else if is_telegram_url {
+                "telegram"
+            } else {
+                "http"
+            }
+            .to_string(),
             state: "starting".to_string(),
             downloaded: 0,
             total: 0,
@@ -251,10 +457,13 @@ async fn start_download(
             eta_secs: None,
             error: None,
             path: None,
+            started_at: now_millis() as u64,
         },
         connections: connections.unwrap_or(8).clamp(1, 32),
         filename,
         source: source.to_string(),
+        dest_dir,
+        category: category.and_then(|value| normalize_category(&value)),
         cancel: None,
         torrent: None,
     };
@@ -270,12 +479,24 @@ async fn start_download(
     emit_view(app, view.clone());
 
     if torrent {
-        // Torrent setup (DHT, metadata, trackers) can take a moment; keep the
-        // add request responsive and report failures through the job itself.
         let bg_app = app.clone();
         let bg_id = id.clone();
+        let bg_url = url.clone();
         tauri::async_runtime::spawn(async move {
-            if let Err(err) = spawn_torrent(bg_app.clone(), bg_id.clone(), url).await {
+            if let Err(err) = spawn_torrent(bg_app.clone(), bg_id.clone(), bg_url).await {
+                update_job(&bg_app, &bg_id, |rec| {
+                    rec.view.state = "error".into();
+                    rec.view.error = Some(err);
+                });
+            }
+        });
+    } else if is_telegram_url {
+        // Use Telegram downloader (tdln-based)
+        let bg_app = app.clone();
+        let bg_id = id.clone();
+        let bg_url = url.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Err(err) = spawn_telegram_download(bg_app.clone(), bg_id.clone(), bg_url).await {
                 update_job(&bg_app, &bg_id, |rec| {
                     rec.view.state = "error".into();
                     rec.view.error = Some(err);
@@ -290,17 +511,17 @@ async fn start_download(
 }
 
 fn spawn_http(app: AppHandle, id: String, url: String) {
-    let (engine, connections, filename) = {
+    let (engine, connections, filename, dir) = {
         let st = app.state::<AppState>();
         let jobs = st.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        let (connections, filename) = jobs
+        let (connections, filename, dest) = jobs
             .get(&id)
-            .map(|r| (r.connections, r.filename.clone()))
-            .unwrap_or((8, None));
+            .map(|r| (r.connections, r.filename.clone(), r.dest_dir.clone()))
+            .unwrap_or((8, None, None));
         drop(jobs);
-        (st.engine.clone(), connections, filename)
+        let dir = dest.unwrap_or_else(|| current_download_dir(&app));
+        (st.engine.clone(), connections, filename, dir)
     };
-    let dir = current_download_dir(&app);
 
     let cancel = CancellationToken::new();
     {
@@ -403,10 +624,15 @@ fn spawn_http(app: AppHandle, id: String, url: String) {
 }
 
 async fn spawn_torrent(app: AppHandle, id: String, url: String) -> Result<(), String> {
-    let dir = current_download_dir(&app);
-    let cell = {
+    let (cell, dir) = {
         let st = app.state::<AppState>();
-        Arc::clone(&st.torrent_engine)
+        let jobs = st.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let dest = jobs.get(&id).and_then(|r| r.dest_dir.clone());
+        drop(jobs);
+        (
+            Arc::clone(&st.torrent_engine),
+            dest.unwrap_or_else(|| current_download_dir(&app)),
+        )
     };
 
     update_job(&app, &id, |rec| {
@@ -540,14 +766,101 @@ fn spawn_torrent_monitor(app: AppHandle, id: String, job: TorrentJob) {
     });
 }
 
+/// Spawn a Telegram download using tdln binary
+async fn spawn_telegram_download(app: AppHandle, id: String, url: String) -> Result<(), String> {
+    let st = app.state::<AppState>();
+    let downloader = st
+        .telegram_downloader
+        .get()
+        .ok_or("Telegram downloader not initialized")?;
+
+    // Get the job to find dest_dir
+    let dest_dir = {
+        let st = app.state::<AppState>();
+        let jobs = st.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        jobs.get(&id)
+            .and_then(|r| r.dest_dir.clone())
+            .unwrap_or_else(|| current_download_dir(&app))
+    };
+
+    // Extract media from the URL
+    let media_files = downloader
+        .extract_media_from_url(&url)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if media_files.is_empty() {
+        return Err("No media found in Telegram message".into());
+    }
+
+    // Create download options
+    let options = TelegramDownloadOptions {
+        output_dir: dest_dir,
+        selected_files: vec![], // Will download all
+        max_concurrent: 4,
+    };
+
+    // Download files
+    let downloaded = downloader
+        .download_files(
+            media_files
+                .into_iter()
+                .map(|mut f| {
+                    f.selected = true;
+                    f
+                })
+                .collect(),
+            options,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+
+    // Update job with completion status
+    for downloaded_file in downloaded {
+        update_job(&app, &id, |rec| {
+            rec.view.state = "completed".into();
+            rec.view.downloaded = downloaded_file.file_size as u64;
+            rec.view.total = downloaded_file.file_size as u64;
+            rec.view.speed_bps = 0.0;
+            rec.view.eta_secs = None;
+            rec.view.path = downloaded_file
+                .local_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_string());
+            if let Some(name) = downloaded_file
+                .local_path
+                .as_ref()
+                .and_then(|p| p.file_name().and_then(|n| n.to_str()))
+            {
+                rec.view.name = name.to_string();
+            }
+        });
+    }
+
+    record_completion(&app, &id, 0, None);
+    Ok(())
+}
+
 #[tauri::command]
 async fn add_download(
     app: AppHandle,
     url: String,
     connections: Option<usize>,
     filename: Option<String>,
-) -> Result<JobView, String> {
-    start_download(&app, url, connections, filename, "app").await
+) -> Result<Option<JobView>, String> {
+    let url = url.trim().to_string();
+    let download_dir = current_download_dir(&app).to_string_lossy().into_owned();
+    if is_telegram_link(&url) {
+        open_telegram_picker(app, url, Some(download_dir)).await?;
+        return Ok(None);
+    }
+    if is_mega_link(&url) {
+        open_mega_picker(app, url, Some(download_dir)).await?;
+        return Ok(None);
+    }
+    start_download(&app, url, connections, filename, "app", None, None)
+        .await
+        .map(Some)
 }
 
 #[tauri::command]
@@ -648,13 +961,8 @@ fn set_download_dir(app: AppHandle, path: String) -> Result<Settings, String> {
     {
         let st = app.state::<AppState>();
         *st.download_dir.lock().unwrap_or_else(|e| e.into_inner()) = dir.clone();
-        let stored = StoredSettings {
-            download_dir: Some(dir.to_string_lossy().into_owned()),
-        };
-        if let Ok(json) = serde_json::to_string_pretty(&stored) {
-            let _ = std::fs::write(&st.settings_path, json);
-        }
     }
+    persist_settings(&app);
 
     Ok(settings_payload(&app))
 }
@@ -675,9 +983,11 @@ fn open_folder(app: AppHandle, id: Option<String>) -> Result<(), String> {
 fn reveal(path: &Path) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
+        // Explorer joins `/select,` with the following path argument itself, so
+        // Rust's normal argument quoting handles spaces in the file name.
         let mut cmd = std::process::Command::new("explorer");
         if path.exists() {
-            cmd.arg(format!("/select,{}", path.display()));
+            cmd.arg("/select,").arg(path);
         } else if let Some(parent) = path.parent() {
             cmd.arg(parent);
         } else {
@@ -688,27 +998,59 @@ fn reveal(path: &Path) -> Result<(), String> {
 
     #[cfg(target_os = "macos")]
     {
-        let target = if path.is_file() {
-            path.parent().unwrap_or(path)
+        // `open -R` reveals the file in Finder and selects it.
+        let mut cmd = std::process::Command::new("open");
+        if path.exists() {
+            cmd.arg("-R").arg(path);
+        } else if let Some(parent) = path.parent() {
+            cmd.arg(parent);
         } else {
-            path
-        };
-        std::process::Command::new("open")
-            .arg(target)
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+            cmd.arg(path);
+        }
+        cmd.spawn().map(|_| ()).map_err(|e| e.to_string())
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let target = if path.is_file() {
-            path.parent().unwrap_or(path)
-        } else {
+        let target = if path.exists() {
             path
+        } else {
+            path.parent().unwrap_or(path)
         };
+        let parent = target.parent().unwrap_or(target);
+
+        // Try file managers that support selecting an item, then fall back to
+        // simply opening the containing folder.
+        let attempts: &[(&str, &[&str])] = if target.is_file() {
+            &[
+                ("nautilus", &["--select"]),
+                ("dolphin", &["--select"]),
+                ("thunar", &[]),
+                ("nemo", &[]),
+                ("caja", &[]),
+            ]
+        } else {
+            &[("xdg-open", &[])]
+        };
+
+        for (program, flags) in attempts {
+            let mut cmd = std::process::Command::new(program);
+            for flag in *flags {
+                cmd.arg(flag);
+            }
+            if target.is_file() {
+                cmd.arg(target);
+            } else {
+                cmd.arg(parent);
+            }
+            if cmd.spawn().is_ok() {
+                return Ok(());
+            }
+        }
+
+        // Last resort: open the folder.
         std::process::Command::new("xdg-open")
-            .arg(target)
+            .arg(parent)
             .spawn()
             .map(|_| ())
             .map_err(|e| e.to_string())
@@ -791,42 +1133,56 @@ fn clear_history(app: AppHandle) -> Vec<HistoryEntry> {
     Vec::new()
 }
 
-const BROWSER_HOME: &str = "https://duckduckgo.com/";
-const BROWSER_CHROME_HEIGHT: f64 = 56.0;
+const BROWSER_CHROME_HEIGHT: f64 = 88.0;
+const GOOGLE_SEARCH: &str = "https://www.google.com/search";
 
-/// Injected into every page: keep `target="_blank"` links in the same webview
-/// and turn `window.open` into a normal navigation.
-const BROWSER_PAGE_SCRIPT: &str = r#"
-(function () {
-  const rewrite = () => {
-    document.querySelectorAll('a[target="_blank"]').forEach((a) => { a.target = "_self"; });
-  };
-  rewrite();
-  try {
-    new MutationObserver(rewrite).observe(document.documentElement, { childList: true, subtree: true });
-  } catch (_) {}
-  try {
-    window.open = function (url) {
-      if (url) window.location.href = String(url);
-      return null;
-    };
-  } catch (_) {}
-})();
-"#;
-
-fn browser_home() -> tauri::Url {
-    BROWSER_HOME.parse().expect("valid browser home URL")
+fn browser_home_url(app: &AppHandle) -> tauri::Url {
+    current_browser_home(app)
+        .and_then(|home| home.parse::<tauri::Url>().ok())
+        .filter(is_browser_url)
+        .unwrap_or_else(|| {
+            "about:blank"
+                .parse()
+                .expect("about:blank is always a valid URL")
+        })
 }
 
 fn is_browser_url(url: &tauri::Url) -> bool {
     matches!(url.scheme(), "http" | "https") || url.as_str() == "about:blank"
 }
 
-/// Turn address-bar input into a URL, searching DuckDuckGo for plain text.
-fn normalize_browser_url(input: &str) -> Result<tauri::Url, String> {
+/// Validate the user's home page. An empty string means "blank new tab".
+fn normalize_home_input(input: &str) -> Result<String, String> {
+    let input = input.trim();
+    if input.is_empty() || input.eq_ignore_ascii_case("about:blank") {
+        return Ok(String::new());
+    }
+
+    let lower = input.to_ascii_lowercase();
+    let candidate = if lower.starts_with("http://") || lower.starts_with("https://") {
+        input.to_string()
+    } else if lower.starts_with("localhost") || lower.starts_with("127.0.0.1") {
+        format!("http://{input}")
+    } else if input.contains("://") {
+        return Err("Only http(s) home pages are allowed".into());
+    } else {
+        format!("https://{input}")
+    };
+
+    let url: tauri::Url = candidate
+        .parse()
+        .map_err(|_| "That home page is not valid".to_string())?;
+    if !is_browser_url(&url) || url.as_str() == "about:blank" {
+        return Err("Only http(s) home pages are allowed".into());
+    }
+    Ok(url.to_string())
+}
+
+/// Turn address-bar input into a URL, searching Google for plain text.
+fn normalize_browser_url(app: &AppHandle, input: &str) -> Result<tauri::Url, String> {
     let input = input.trim();
     if input.is_empty() {
-        return Ok(browser_home());
+        return Ok(browser_home_url(app));
     }
     let lower = input.to_ascii_lowercase();
     if lower.starts_with("http://") || lower.starts_with("https://") {
@@ -850,7 +1206,7 @@ fn normalize_browser_url(input: &str) -> Result<tauri::Url, String> {
             .map_err(|_| "That address is not valid".to_string());
     }
 
-    let mut search = browser_home();
+    let mut search: tauri::Url = GOOGLE_SEARCH.parse().expect("valid search URL");
     search.query_pairs_mut().append_pair("q", input);
     Ok(search)
 }
@@ -868,7 +1224,101 @@ fn plausible_filename(name: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Route downloads started in the built-in browser into the app engine.
+fn category_for_url(url: &str, filename: Option<&str>) -> String {
+    let name = filename
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            tauri::Url::parse(url)
+                .ok()
+                .and_then(|parsed| dm_engine::util::filename_from_url(&parsed))
+        })
+        .unwrap_or_else(|| display_name(url));
+    let kind = if is_torrent(url) { "torrent" } else { "http" };
+    history::category_for(&name, kind)
+}
+
+fn category_label(category: &str) -> String {
+    match category {
+        "video" => "Video",
+        "audio" => "Audio",
+        "image" => "Image",
+        "document" => "Document",
+        // IDM calls this class "Compressed"; keep the internal id as `archive`.
+        "archive" => "Compressed",
+        "program" => "Program",
+        "torrent" => "Torrent",
+        _ => "Other",
+    }
+    .to_string()
+}
+
+fn tab_label(id: &str) -> String {
+    format!("browser-page-{id}")
+}
+
+fn tabs_view(app: &AppHandle) -> TabsView {
+    let st = app.state::<AppState>();
+    let browser = st.browser.lock().unwrap_or_else(|e| e.into_inner());
+    TabsView {
+        tabs: browser
+            .tabs
+            .iter()
+            .map(|tab| TabView {
+                id: tab.id.clone(),
+                title: tab.title.clone(),
+                url: tab.url.clone(),
+            })
+            .collect(),
+        active: browser.active.clone(),
+    }
+}
+
+fn emit_tabs(app: &AppHandle) {
+    let view = tabs_view(app);
+    if let Some(window) = app.get_window("browser") {
+        let title = view
+            .tabs
+            .iter()
+            .find(|tab| Some(&tab.id) == view.active.as_ref())
+            .map(|tab| tab.title.trim())
+            .filter(|title| !title.is_empty())
+            .unwrap_or("Download Manager Browser");
+        let _ = window.set_title(&format!("{title} — Download Manager"));
+    }
+    let _ = app.emit("browser-tabs", view);
+}
+
+fn update_tab_state(app: &AppHandle, id: &str, url: Option<String>, title: Option<String>) {
+    {
+        let st = app.state::<AppState>();
+        let mut browser = st.browser.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tab) = browser.tabs.iter_mut().find(|tab| tab.id == id) {
+            if let Some(url) = url {
+                tab.url = url;
+            }
+            if let Some(title) = title {
+                tab.title = title;
+            }
+        }
+    }
+    emit_tabs(app);
+}
+
+fn active_tab_id(app: &AppHandle) -> Option<String> {
+    let st = app.state::<AppState>();
+    let browser = st.browser.lock().unwrap_or_else(|e| e.into_inner());
+    browser.active.clone()
+}
+
+fn active_webview(app: &AppHandle) -> Result<tauri::Webview, String> {
+    let id = active_tab_id(app).ok_or_else(|| "The browser is not open".to_string())?;
+    app.get_webview(&tab_label(&id))
+        .ok_or_else(|| "The browser is not open".to_string())
+}
+
+/// Route downloads started in the built-in browser into the confirmation queue.
 fn handle_browser_download(app: &AppHandle, event: DownloadEvent<'_>) -> bool {
     match event {
         DownloadEvent::Requested { url, destination } => {
@@ -888,9 +1338,16 @@ fn handle_browser_download(app: &AppHandle, event: DownloadEvent<'_>) -> bool {
                         .unwrap_or(true)
                 });
             let app = app.clone();
-            let url = url.to_string();
+            let url_str = url.to_string();
+            let download_dir = current_download_dir(&app).to_string_lossy().into_owned();
             tauri::async_runtime::spawn(async move {
-                let _ = start_download(&app, url, None, suggested, "browser").await;
+                if is_telegram_link(&url_str) {
+                    let _ = open_telegram_picker(app, url_str, Some(download_dir)).await;
+                } else if is_mega_link(&url_str) {
+                    let _ = open_mega_picker(app, url_str, Some(download_dir)).await;
+                } else {
+                    let _ = enqueue_pending(&app, url_str, suggested, None, "browser").await;
+                }
             });
             // Cancel the webview's own download; the app takes over.
             false
@@ -910,133 +1367,581 @@ fn layout_browser(window: &Window) {
         let _ = chrome.set_position(PhysicalPosition::new(0, 0));
         let _ = chrome.set_size(PhysicalSize::new(size.width.max(1), bar.max(1)));
     }
-    if let Some(page) = app.get_webview("browser-page") {
-        let _ = page.set_position(PhysicalPosition::new(0, bar as i32));
-        let _ = page.set_size(PhysicalSize::new(
-            size.width.max(1),
-            size.height.saturating_sub(bar).max(1),
-        ));
+
+    let (active, ids) = {
+        let st = app.state::<AppState>();
+        let browser = st.browser.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            browser.active.clone(),
+            browser
+                .tabs
+                .iter()
+                .map(|tab| tab.id.clone())
+                .collect::<Vec<_>>(),
+        )
+    };
+
+    for id in ids {
+        let Some(page) = app.get_webview(&tab_label(&id)) else {
+            continue;
+        };
+        if Some(id.as_str()) == active.as_deref() {
+            let _ = page.set_position(PhysicalPosition::new(0, bar as i32));
+            let _ = page.set_size(PhysicalSize::new(
+                size.width.max(1),
+                size.height.saturating_sub(bar).max(1),
+            ));
+            let _ = page.show();
+        } else {
+            let _ = page.hide();
+        }
     }
 }
 
-fn create_browser(app: &AppHandle) -> tauri::Result<()> {
-    let window = WindowBuilder::new(app, "browser")
-        .title("Download Manager Browser")
-        .inner_size(1120.0, 780.0)
-        .min_inner_size(720.0, 480.0)
-        .center()
-        .build()?;
-
-    let size = window.inner_size()?;
-    let scale = window.scale_factor()?;
+fn create_tab_webview(
+    app: &AppHandle,
+    window: &Window,
+    id: &str,
+    url: tauri::Url,
+) -> Result<(), String> {
+    let size = window.inner_size().map_err(|e| e.to_string())?;
+    let scale = window.scale_factor().map_err(|e| e.to_string())?;
     let bar = (BROWSER_CHROME_HEIGHT * scale).round() as u32;
-
-    window.add_child(
-        WebviewBuilder::new("browser-chrome", WebviewUrl::App("browser.html".into())),
-        PhysicalPosition::new(0, 0),
-        PhysicalSize::new(size.width.max(1), bar.max(1)),
-    )?;
-
+    let label = tab_label(id);
     let download_app = app.clone();
-    let new_window_app = app.clone();
-    let page_app = app.clone();
+    let load_app = app.clone();
+    let nav_app = app.clone();
+    let load_id = id.to_string();
     let title_app = app.clone();
+    let title_id = id.to_string();
 
-    window.add_child(
-        WebviewBuilder::new("browser-page", WebviewUrl::External(browser_home()))
-            .on_navigation(is_browser_url)
-            .on_new_window(move |url, _features| {
-                if is_browser_url(&url) {
-                    if let Some(page) = new_window_app.get_webview("browser-page") {
-                        let _ = page.navigate(url);
+    window
+        .add_child(
+            WebviewBuilder::new(&label, WebviewUrl::External(url))
+                .on_navigation(move |target| {
+                    let text = target.to_string();
+                    if adblock::is_blocked_document(&text) {
+                        return false;
                     }
-                }
-                NewWindowResponse::Deny
-            })
-            .on_download(move |_webview, event| handle_browser_download(&download_app, event))
-            .on_page_load(move |webview, payload| {
-                if matches!(payload.event(), PageLoadEvent::Finished) {
-                    let _ = webview.eval(BROWSER_PAGE_SCRIPT);
-                    let _ = page_app.emit("browser-url", payload.url().to_string());
-                }
-            })
-            .on_document_title_changed(move |_webview, title| {
-                if let Some(window) = title_app.get_window("browser") {
-                    let _ = window.set_title(&format!("{title} — Download Manager"));
-                }
-            })
-            .focused(true),
-        PhysicalPosition::new(0, bar as i32),
-        PhysicalSize::new(size.width.max(1), size.height.saturating_sub(bar).max(1)),
-    )?;
+                    if is_telegram_link(&text) || is_mega_link(&text) {
+                        let app = nav_app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let dir = current_download_dir(&app).to_string_lossy().into_owned();
+                            if is_telegram_link(&text) {
+                                let _ = open_telegram_picker(app, text, Some(dir)).await;
+                            } else {
+                                let _ = open_mega_picker(app, text, Some(dir)).await;
+                            }
+                        });
+                        return false;
+                    }
+                    is_browser_url(target)
+                })
+                .on_download(move |_webview, event| handle_browser_download(&download_app, event))
+                .on_page_load(move |webview, payload| {
+                    let url = payload.url().to_string();
+                    match payload.event() {
+                        PageLoadEvent::Started => {
+                            update_tab_state(&load_app, &load_id, Some(url), None);
+                            // Inject adblock CSS as early as possible
+                            let _ = webview.eval(adblock::COSMETIC_SCRIPT);
+                        }
+                        PageLoadEvent::Finished => {
+                            update_tab_state(&load_app, &load_id, Some(url), None);
+                            // Re-inject in case it was stripped
+                            let _ = webview.eval(adblock::COSMETIC_SCRIPT);
+                        }
+                    }
+                })
+                .on_document_title_changed(move |_webview, title| {
+                    update_tab_state(&title_app, &title_id, None, Some(title));
+                })
+                .focused(false),
+            PhysicalPosition::new(0, bar as i32),
+            PhysicalSize::new(size.width.max(1), size.height.saturating_sub(bar).max(1)),
+        )
+        .map_err(|e| e.to_string())?;
 
-    let resize_app = app.clone();
-    window.on_window_event(move |event| {
-        if matches!(
-            event,
-            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }
-        ) {
-            if let Some(window) = resize_app.get_window("browser") {
-                layout_browser(&window);
-            }
-        }
-    });
-
+    // Install network-level adblock filter. User-initiated popups become tabs;
+    // unsolicited script popups are discarded by the engine.
+    if let Some(webview) = app.get_webview(&label) {
+        let popup_app = app.clone();
+        adblock::install_with_popup(&webview, move |target| {
+            let app = popup_app.clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = browser_new_tab_inner(&app, Some(target)).await;
+            });
+        });
+    }
     Ok(())
 }
 
-#[tauri::command]
-async fn open_browser(app: AppHandle) -> Result<(), String> {
-    ensure_browser(&app).map_err(|e| e.to_string())
-}
-
-fn ensure_browser(app: &AppHandle) -> tauri::Result<()> {
+fn create_browser(app: &AppHandle, first: Option<tauri::Url>) -> Result<(), String> {
     if let Some(window) = app.get_window("browser") {
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
         return Ok(());
     }
-    create_browser(app)
+
+    let window = WindowBuilder::new(app, "browser")
+        .title("Download Manager Browser")
+        .inner_size(1120.0, 780.0)
+        .min_inner_size(720.0, 480.0)
+        .center()
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let size = window.inner_size().map_err(|e| e.to_string())?;
+    let scale = window.scale_factor().map_err(|e| e.to_string())?;
+    let bar = (BROWSER_CHROME_HEIGHT * scale).round() as u32;
+
+    window
+        .add_child(
+            WebviewBuilder::new("browser-chrome", WebviewUrl::App("browser.html".into())),
+            PhysicalPosition::new(0, 0),
+            PhysicalSize::new(size.width.max(1), bar.max(1)),
+        )
+        .map_err(|e| e.to_string())?;
+
+    // Install adblock on the trusted browser chrome as well
+    if let Some(webview) = app.get_webview("browser-chrome") {
+        adblock::install(&webview);
+    }
+
+    let resize_app = app.clone();
+    window.on_window_event(move |event| match event {
+        WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+            if let Some(window) = resize_app.get_window("browser") {
+                layout_browser(&window);
+            }
+        }
+        WindowEvent::Destroyed => {
+            let st = resize_app.state::<AppState>();
+            let mut browser = st.browser.lock().unwrap_or_else(|e| e.into_inner());
+            browser.tabs.clear();
+            browser.active = None;
+        }
+        _ => {}
+    });
+
+    let url = first.unwrap_or_else(|| browser_home_url(app));
+    add_tab(app, Some(url))?;
+    let _ = window.set_focus();
+    Ok(())
+}
+
+fn add_tab(app: &AppHandle, target: Option<tauri::Url>) -> Result<String, String> {
+    let window = app
+        .get_window("browser")
+        .ok_or_else(|| "The browser is not open".to_string())?;
+    let url = target.unwrap_or_else(|| browser_home_url(app));
+    let id = {
+        let st = app.state::<AppState>();
+        let mut browser = st.browser.lock().unwrap_or_else(|e| e.into_inner());
+        browser.counter += 1;
+        let id = browser.counter.to_string();
+        browser.tabs.push(TabInfo {
+            id: id.clone(),
+            title: String::new(),
+            url: url.to_string(),
+        });
+        browser.active = Some(id.clone());
+        id
+    };
+
+    if let Err(err) = create_tab_webview(app, &window, &id, url) {
+        let st = app.state::<AppState>();
+        let mut browser = st.browser.lock().unwrap_or_else(|e| e.into_inner());
+        browser.tabs.retain(|tab| tab.id != id);
+        browser.active = browser.tabs.last().map(|tab| tab.id.clone());
+        return Err(err);
+    }
+
+    layout_browser(&window);
+    emit_tabs(app);
+    Ok(id)
+}
+
+fn ensure_browser(app: &AppHandle) -> Result<(), String> {
+    if let Some(window) = app.get_window("browser") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+        return Ok(());
+    }
+    create_browser(app, None)
+}
+
+async fn browser_new_tab_inner(app: &AppHandle, url: Option<String>) -> Result<TabsView, String> {
+    let target = match url {
+        Some(value) if !value.trim().is_empty() => Some(normalize_browser_url(app, &value)?),
+        _ => None,
+    };
+
+    if app.get_window("browser").is_none() {
+        create_browser(app, target)?;
+    } else {
+        add_tab(app, target)?;
+    }
+    Ok(tabs_view(app))
+}
+
+#[tauri::command]
+async fn open_browser(app: AppHandle) -> Result<(), String> {
+    ensure_browser(&app)
+}
+
+#[tauri::command]
+async fn browser_tabs(app: AppHandle) -> TabsView {
+    tabs_view(&app)
+}
+
+#[tauri::command]
+async fn browser_new_tab(app: AppHandle, url: Option<String>) -> Result<TabsView, String> {
+    browser_new_tab_inner(&app, url).await
+}
+
+#[tauri::command]
+async fn browser_close_tab(app: AppHandle, id: String) -> Result<TabsView, String> {
+    let remaining = {
+        let st = app.state::<AppState>();
+        let mut browser = st.browser.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(index) = browser.tabs.iter().position(|tab| tab.id == id) else {
+            return Err("No such tab".to_string());
+        };
+        browser.tabs.remove(index);
+        if browser.active.as_deref() == Some(id.as_str()) {
+            browser.active = if browser.tabs.is_empty() {
+                None
+            } else {
+                let next = index.min(browser.tabs.len() - 1);
+                Some(browser.tabs[next].id.clone())
+            };
+        }
+        browser.tabs.len()
+    };
+
+    if let Some(webview) = app.get_webview(&tab_label(&id)) {
+        let _ = webview.close();
+    }
+
+    if remaining == 0 {
+        if let Some(window) = app.get_window("browser") {
+            let _ = window.close();
+        }
+        let empty = TabsView {
+            tabs: Vec::new(),
+            active: None,
+        };
+        let _ = app.emit("browser-tabs", empty.clone());
+        return Ok(empty);
+    }
+
+    if let Some(window) = app.get_window("browser") {
+        layout_browser(&window);
+    }
+    emit_tabs(&app);
+    Ok(tabs_view(&app))
+}
+
+#[tauri::command]
+async fn browser_switch_tab(app: AppHandle, id: String) -> Result<TabsView, String> {
+    {
+        let st = app.state::<AppState>();
+        let mut browser = st.browser.lock().unwrap_or_else(|e| e.into_inner());
+        if !browser.tabs.iter().any(|tab| tab.id == id) {
+            return Err("No such tab".to_string());
+        }
+        browser.active = Some(id);
+    }
+    if let Some(window) = app.get_window("browser") {
+        layout_browser(&window);
+    }
+    emit_tabs(&app);
+    Ok(tabs_view(&app))
 }
 
 #[tauri::command]
 async fn browser_navigate(app: AppHandle, url: String) -> Result<(), String> {
-    let target = normalize_browser_url(&url)?;
-    page_webview(&app)?
+    let target = normalize_browser_url(&app, &url)?;
+    let target_text = target.to_string();
+    let download_dir = current_download_dir(&app).to_string_lossy().into_owned();
+    if is_telegram_link(&target_text) {
+        open_telegram_picker(app, target_text, Some(download_dir)).await?;
+        return Ok(());
+    }
+    if is_mega_link(&target_text) {
+        open_mega_picker(app, target_text, Some(download_dir)).await?;
+        return Ok(());
+    }
+    active_webview(&app)?
         .navigate(target)
         .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn browser_back(app: AppHandle) -> Result<(), String> {
-    page_webview(&app)?
+async fn browser_back(app: AppHandle) -> Result<(), String> {
+    active_webview(&app)?
         .eval("history.back()")
         .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn browser_forward(app: AppHandle) -> Result<(), String> {
-    page_webview(&app)?
+async fn browser_forward(app: AppHandle) -> Result<(), String> {
+    active_webview(&app)?
         .eval("history.forward()")
         .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn browser_reload(app: AppHandle) -> Result<(), String> {
-    page_webview(&app)?.reload().map_err(|e| e.to_string())
+async fn browser_reload(app: AppHandle) -> Result<(), String> {
+    active_webview(&app)?.reload().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn browser_go_home(app: AppHandle) -> Result<(), String> {
-    page_webview(&app)?
-        .navigate(browser_home())
+async fn browser_go_home(app: AppHandle) -> Result<(), String> {
+    active_webview(&app)?
+        .navigate(browser_home_url(&app))
         .map_err(|e| e.to_string())
 }
 
-fn page_webview(app: &AppHandle) -> Result<tauri::Webview, String> {
-    app.get_webview("browser-page")
-        .ok_or_else(|| "The browser is not open".to_string())
+#[tauri::command]
+fn set_browser_home(app: AppHandle, url: String) -> Result<Settings, String> {
+    let normalized = normalize_home_input(&url)?;
+    {
+        let st = app.state::<AppState>();
+        *st.browser_home.lock().unwrap_or_else(|e| e.into_inner()) = if normalized.is_empty() {
+            None
+        } else {
+            Some(normalized)
+        };
+    }
+    persist_settings(&app);
+    Ok(settings_payload(&app))
+}
+
+/* ---------- IDM-style download confirmation ---------- */
+
+fn pending_view(app: &AppHandle) -> Option<PendingView> {
+    let st = app.state::<AppState>();
+    let queue = st.pending.lock().unwrap_or_else(|e| e.into_inner());
+    let total = queue.len();
+    let first = queue.front()?;
+    Some(PendingView {
+        id: first.id.clone(),
+        url: first.url.clone(),
+        filename: first.filename.clone().unwrap_or_default(),
+        category: first.category.clone(),
+        category_label: category_label(&first.category),
+        dest_dir: first.dest_dir.to_string_lossy().into_owned(),
+        source: first.source.clone(),
+        index: 1,
+        total,
+    })
+}
+
+/// Queue a download and show the IDM-style confirmation dialog. The engine is
+/// only started after the user presses Start Download.
+async fn enqueue_pending(
+    app: &AppHandle,
+    url: String,
+    filename: Option<String>,
+    connections: Option<usize>,
+    source: &str,
+) -> Result<PendingView, String> {
+    let url = url.trim().to_string();
+    if url.is_empty() {
+        return Err("Enter a URL or magnet link".into());
+    }
+    let lower = url.to_ascii_lowercase();
+    if !(lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("magnet:"))
+    {
+        return Err("Only http(s) URLs and magnet links are supported".into());
+    }
+
+    let resolved_url = url.clone();
+
+    let filename = filename
+        .as_deref()
+        .map(dm_engine::util::sanitize_filename)
+        .filter(|name| !name.is_empty() && name != "download");
+    let category = category_for_url(&resolved_url, filename.as_deref());
+    let id = {
+        let st = app.state::<AppState>();
+        st.pending_seq.fetch_add(1, Ordering::SeqCst).to_string()
+    };
+
+    {
+        let st = app.state::<AppState>();
+        let mut queue = st.pending.lock().unwrap_or_else(|e| e.into_inner());
+        queue.push_back(PendingDownload {
+            id,
+            url: resolved_url,
+            filename,
+            connections,
+            source: source.to_string(),
+            dest_dir: current_download_dir(app),
+            category,
+        });
+    }
+
+    let view = pending_view(app).ok_or_else(|| "Could not queue the download".to_string())?;
+    show_prompt(app);
+    Ok(view)
+}
+
+fn show_prompt(app: &AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Err(err) = ensure_prompt_window(&app) {
+            eprintln!("prompt: {err}");
+            return;
+        }
+        if let Some(window) = app.get_webview_window("download-prompt") {
+            let _ = window.show();
+            let _ = window.unminimize();
+            let _ = window.set_focus();
+        }
+        if let Some(view) = pending_view(&app) {
+            let _ = app.emit("pending-update", view);
+        }
+    });
+}
+
+fn ensure_prompt_window(app: &AppHandle) -> Result<(), String> {
+    if app.get_webview_window("download-prompt").is_some() {
+        return Ok(());
+    }
+
+    let window = WebviewWindowBuilder::new(
+        app,
+        "download-prompt",
+        WebviewUrl::App("prompt.html".into()),
+    )
+    .title("Download")
+    .inner_size(568.0, 452.0)
+    .resizable(false)
+    .minimizable(false)
+    .maximizable(false)
+    .always_on_top(true)
+    .center()
+    .focused(true)
+    .build()
+    .map_err(|e| e.to_string())?;
+
+    let close_app = app.clone();
+    window.on_window_event(move |event| {
+        if let WindowEvent::CloseRequested { api, .. } = event {
+            api.prevent_close();
+            // Closing the dialog is the same as pressing Cancel.
+            cancel_pending_internal(&close_app, None);
+        }
+    });
+    Ok(())
+}
+
+/// Show the next pending item, or hide the dialog when the queue is empty.
+fn advance_pending(app: &AppHandle) -> Option<PendingView> {
+    let view = pending_view(app);
+    let _ = app.emit("pending-update", view.clone());
+    if let Some(window) = app.get_webview_window("download-prompt") {
+        match &view {
+            Some(_) => {
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+            None => {
+                let _ = window.hide();
+            }
+        }
+    }
+    view
+}
+
+fn cancel_pending_internal(app: &AppHandle, id: Option<&str>) -> Option<PendingView> {
+    {
+        let st = app.state::<AppState>();
+        let mut queue = st.pending.lock().unwrap_or_else(|e| e.into_inner());
+        match id {
+            Some(id) => {
+                if let Some(index) = queue.iter().position(|item| item.id == id) {
+                    queue.remove(index);
+                }
+            }
+            None => {
+                queue.pop_front();
+            }
+        }
+    }
+    advance_pending(app)
+}
+
+#[tauri::command]
+fn get_pending(app: AppHandle) -> Option<PendingView> {
+    pending_view(&app)
+}
+
+#[tauri::command]
+async fn confirm_pending(
+    app: AppHandle,
+    id: String,
+    dest_dir: String,
+    filename: Option<String>,
+    category: Option<String>,
+) -> Result<Option<PendingView>, String> {
+    let pending = {
+        let st = app.state::<AppState>();
+        let queue = st.pending.lock().unwrap_or_else(|e| e.into_inner());
+        queue
+            .iter()
+            .find(|item| item.id == id)
+            .cloned()
+            .ok_or_else(|| "This download is no longer waiting".to_string())?
+    };
+
+    let trimmed = dest_dir.trim();
+    if trimmed.is_empty() {
+        return Err("Choose a download folder first".into());
+    }
+    let dir = PathBuf::from(trimmed);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Cannot create that folder: {e}"))?;
+    let probe = dir.join(format!(".dm-write-test-{}", std::process::id()));
+    std::fs::write(&probe, b"").map_err(|e| format!("That folder is not writable: {e}"))?;
+    let _ = std::fs::remove_file(&probe);
+
+    let edited = filename
+        .as_deref()
+        .map(dm_engine::util::sanitize_filename)
+        .filter(|name| !name.is_empty() && name != "download");
+    let final_name = edited.or_else(|| pending.filename.clone());
+
+    start_download(
+        &app,
+        pending.url,
+        pending.connections,
+        final_name,
+        &pending.source,
+        Some(dir),
+        category.or_else(|| Some(pending.category.clone())),
+    )
+    .await?;
+
+    {
+        let st = app.state::<AppState>();
+        let mut queue = st.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(index) = queue.iter().position(|item| item.id == id) {
+            queue.remove(index);
+        }
+    }
+    Ok(advance_pending(&app))
+}
+
+#[tauri::command]
+fn cancel_pending(app: AppHandle, id: Option<String>) -> Option<PendingView> {
+    cancel_pending_internal(&app, id.as_deref())
 }
 
 async fn bridge_health() -> &'static str {
@@ -1074,7 +1979,32 @@ async fn bridge_add(
         return forbidden();
     }
 
-    match start_download(&app, req.url, req.connections, req.filename, "extension").await {
+    if is_telegram_link(&req.url) || is_mega_link(&req.url) {
+        let download_dir = current_download_dir(&app).to_string_lossy().into_owned();
+        let picker = if is_telegram_link(&req.url) {
+            open_telegram_picker(app.clone(), req.url, Some(download_dir))
+                .await
+                .map(|_| "telegram")
+        } else {
+            open_mega_picker(app.clone(), req.url, Some(download_dir))
+                .await
+                .map(|_| "mega")
+        };
+        return match picker {
+            Ok(name) => (
+                StatusCode::OK,
+                Json(serde_json::json!({ "queued": false, "picker": name })),
+            )
+                .into_response(),
+            Err(err) => (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": err })),
+            )
+                .into_response(),
+        };
+    }
+
+    match enqueue_pending(&app, req.url, req.filename, req.connections, "extension").await {
         Ok(view) => (StatusCode::OK, Json(view)).into_response(),
         Err(err) => (
             StatusCode::BAD_REQUEST,
@@ -1101,21 +2031,37 @@ async fn bridge_open_browser(
     if !origin_allowed(&headers) {
         return forbidden();
     }
-    if let Err(err) = ensure_browser(&app) {
+
+    let result = match req.url {
+        Some(url) => browser_new_tab_inner(&app, Some(url)).await.map(|_| ()),
+        None => ensure_browser(&app),
+    };
+    if let Err(err) = result {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": err.to_string() })),
         )
             .into_response();
     }
-    if let Some(url) = req.url {
-        if let Ok(target) = normalize_browser_url(&url) {
-            if let Some(page) = app.get_webview("browser-page") {
-                let _ = page.navigate(target);
-            }
-        }
-    }
     (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()
+}
+
+/// Development-only inspection of the pending-download queue.
+#[cfg(debug_assertions)]
+async fn bridge_pending(AxumState(app): AxumState<AppHandle>, headers: HeaderMap) -> AxumResponse {
+    if !origin_allowed(&headers) {
+        return forbidden();
+    }
+    (StatusCode::OK, Json(pending_view(&app))).into_response()
+}
+
+/// Development-only inspection of browser tabs.
+#[cfg(debug_assertions)]
+async fn bridge_tabs(AxumState(app): AxumState<AppHandle>, headers: HeaderMap) -> AxumResponse {
+    if !origin_allowed(&headers) {
+        return forbidden();
+    }
+    (StatusCode::OK, Json(tabs_view(&app))).into_response()
 }
 
 /// Read-only snapshot of the queue, handy for debugging and future UI work.
@@ -1137,20 +2083,347 @@ fn spawn_bridge(app: AppHandle) {
             .route("/jobs", get(bridge_jobs))
             .route("/add", post(bridge_add));
         #[cfg(debug_assertions)]
-        let router = router.route("/browser", post(bridge_open_browser));
+        let router = router
+            .route("/browser", post(bridge_open_browser))
+            .route("/pending", get(bridge_pending))
+            .route("/tabs", get(bridge_tabs));
         let router = router.layer(cors).with_state(app);
 
+        // Try to bind with SO_REUSEADDR to handle TIME_WAIT from previous runs
         let listener = match tokio::net::TcpListener::bind(("127.0.0.1", BRIDGE_PORT)).await {
             Ok(listener) => listener,
             Err(err) => {
                 eprintln!("bridge: cannot bind 127.0.0.1:{BRIDGE_PORT}: {err}");
-                return;
+                // Wait briefly and retry once in case it's a stale socket
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                match tokio::net::TcpListener::bind(("127.0.0.1", BRIDGE_PORT)).await {
+                    Ok(listener) => listener,
+                    Err(err) => {
+                        eprintln!("bridge: retry failed: {err}");
+                        return;
+                    }
+                }
             }
         };
         if let Err(err) = axum::serve(listener, router).await {
             eprintln!("bridge stopped: {err}");
         }
     });
+}
+
+/// Get Telegram media files from a URL
+#[tauri::command]
+async fn get_telegram_media(app: AppHandle, url: String) -> Result<Vec<TelegramMediaFile>, String> {
+    let st = app.state::<AppState>();
+    let downloader = st
+        .telegram_downloader
+        .get()
+        .ok_or("Telegram downloader not initialized")?;
+    downloader
+        .extract_media_from_url(&url)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Download selected Telegram files
+#[tauri::command]
+async fn download_telegram_files(
+    app: AppHandle,
+    files: Vec<TelegramMediaFile>,
+    dest_dir: String,
+    url: Option<String>,
+) -> Result<Vec<String>, String> {
+    let st = app.state::<AppState>();
+    let downloader = st
+        .telegram_downloader
+        .get()
+        .ok_or("Telegram downloader not initialized")?;
+
+    let options = TelegramDownloadOptions {
+        output_dir: PathBuf::from(dest_dir),
+        selected_files: files.iter().map(|f| f.id).collect(),
+        max_concurrent: 4,
+    };
+
+    let downloaded = downloader
+        .download_files(files, options)
+        .await
+        .map_err(|e| format!("{}", e))?;
+
+    let origin = url.as_deref().unwrap_or("telegram");
+    for file in &downloaded {
+        if let Some(local) = &file.local_path {
+            record_direct_download(&app, local, origin, "telegram");
+        }
+    }
+
+    Ok(downloaded
+        .iter()
+        .filter_map(|f| {
+            f.local_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_string())
+        })
+        .collect())
+}
+
+/// Open the Telegram file picker dialog
+#[tauri::command]
+async fn open_telegram_picker(
+    app: AppHandle,
+    url: String,
+    download_dir: Option<String>,
+) -> Result<(), String> {
+    let payload = serde_json::json!({
+        "url": url,
+        "downloadDir": download_dir.unwrap_or_default()
+    });
+
+    if let Some(window) = app.get_webview_window("telegram-picker") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+        let _ = window.emit("telegram-picker-open", payload);
+        return Ok(());
+    }
+
+    let window = WebviewWindowBuilder::new(
+        &app,
+        "telegram-picker",
+        WebviewUrl::App("telegram-picker.html".into()),
+    )
+    .title("Telegram Media")
+    .inner_size(720.0, 600.0)
+    .resizable(true)
+    .center()
+    .on_page_load(move |window, event| {
+        if event.event() == PageLoadEvent::Finished {
+            let _ = window.emit("telegram-picker-open", payload.clone());
+        }
+    })
+    .build()
+    .map_err(|e| e.to_string())?;
+
+    let _ = window.show();
+    let _ = window.set_focus();
+    Ok(())
+}
+
+/// Get Telegram authentication status
+#[tauri::command]
+async fn get_telegram_auth_status(app: AppHandle) -> Result<TelegramAuthState, String> {
+    let st = app.state::<AppState>();
+    let auth = st.telegram_auth.lock().unwrap();
+    Ok(auth.clone().unwrap_or(TelegramAuthState {
+        is_logged_in: false,
+        phone_number: None,
+        namespace: "default".to_string(),
+    }))
+}
+
+/// Login to Telegram using tdln
+#[tauri::command]
+async fn telegram_login(
+    app: AppHandle,
+    phone: String,
+    namespace: Option<String>,
+) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let downloader = state
+        .telegram_downloader
+        .get()
+        .ok_or("Telegram downloader not initialized")?;
+
+    let namespace = namespace.unwrap_or_else(|| "default".to_string());
+
+    // Run tdln login command
+    let _output = downloader
+        .tdln_login(&phone, &namespace)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    // Update auth state
+    {
+        let mut auth = state.telegram_auth.lock().unwrap();
+        *auth = Some(TelegramAuthState {
+            is_logged_in: true,
+            phone_number: Some(phone),
+            namespace,
+        });
+    }
+
+    Ok(())
+}
+
+/// Logout from Telegram
+#[tauri::command]
+async fn telegram_logout(app: AppHandle) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let downloader = state
+        .telegram_downloader
+        .get()
+        .ok_or("Telegram downloader not initialized")?;
+
+    let _ = downloader.tdln_logout().await.map_err(|e| e.to_string())?;
+
+    // Clear auth state
+    {
+        let mut auth = state.telegram_auth.lock().unwrap();
+        *auth = Some(TelegramAuthState {
+            is_logged_in: false,
+            phone_number: None,
+            namespace: "default".to_string(),
+        });
+    }
+
+    Ok(())
+}
+
+/// Set Telegram temporary directory
+#[tauri::command]
+async fn set_telegram_temp_dir(app: AppHandle, path: String) -> Result<(), String> {
+    let path = PathBuf::from(path);
+    std::fs::create_dir_all(&path).map_err(|e| format!("Failed to create directory: {}", e))?;
+
+    let state = app.state::<AppState>();
+    {
+        let mut temp_dir = state.telegram_temp_dir.lock().unwrap();
+        *temp_dir = Some(path.clone());
+    }
+
+    // Set TDLN_TEMP environment variable for tdln
+    std::env::set_var("TDLN_TEMP", &path);
+
+    Ok(())
+}
+
+/// Get current Telegram temporary directory
+#[tauri::command]
+async fn get_telegram_temp_dir(app: AppHandle) -> Result<Option<String>, String> {
+    let state = app.state::<AppState>();
+    let temp_dir_opt = {
+        let temp_dir_guard = state.telegram_temp_dir.lock().unwrap();
+        temp_dir_guard
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string())
+    };
+    Ok(temp_dir_opt)
+}
+
+/// Get Mega content (files and folders) from a URL
+#[tauri::command]
+async fn get_mega_content(app: AppHandle, url: String) -> Result<MegaContentResponse, String> {
+    let st = app.state::<AppState>();
+    let downloader = st
+        .mega_downloader
+        .get()
+        .ok_or("Mega downloader not initialized")?;
+
+    let files = downloader
+        .get_public_link_info(&url)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    // Separate files and folders
+    let folders: Vec<MegaFile> = files.iter().filter(|f| f.is_folder).cloned().collect();
+    let file_list: Vec<MegaFile> = files.iter().filter(|f| !f.is_folder).cloned().collect();
+
+    Ok(MegaContentResponse {
+        files: file_list,
+        folders,
+    })
+}
+
+/// Download selected Mega files
+#[tauri::command]
+async fn download_mega_files(
+    app: AppHandle,
+    files: Vec<MegaFile>,
+    dest_dir: String,
+    url: Option<String>,
+) -> Result<Vec<String>, String> {
+    let st = app.state::<AppState>();
+    let downloader = st
+        .mega_downloader
+        .get()
+        .ok_or("Mega downloader not initialized")?;
+
+    let selected_handles: Vec<String> = files
+        .iter()
+        .filter(|f| !f.is_folder)
+        .map(|f| f.handle.clone())
+        .collect();
+
+    let options = MegaDownloadOptions {
+        output_dir: PathBuf::from(dest_dir),
+        selected_handles,
+        max_concurrent: 4,
+    };
+
+    let downloaded = downloader
+        .download_files(files, options)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let origin = url.as_deref().unwrap_or("mega");
+    for path in &downloaded {
+        record_direct_download(&app, path, origin, "mega");
+    }
+
+    Ok(downloaded
+        .into_iter()
+        .map(|p| p.to_string_lossy().to_string())
+        .collect())
+}
+
+/// Open the Mega file picker dialog
+#[tauri::command]
+async fn open_mega_picker(
+    app: AppHandle,
+    url: String,
+    download_dir: Option<String>,
+) -> Result<(), String> {
+    let payload = serde_json::json!({
+        "url": url,
+        "downloadDir": download_dir.unwrap_or_default()
+    });
+
+    if let Some(window) = app.get_webview_window("mega-picker") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+        let _ = window.emit("mega-picker-open", payload);
+        return Ok(());
+    }
+
+    let window = WebviewWindowBuilder::new(
+        &app,
+        "mega-picker",
+        WebviewUrl::App("mega-picker.html".into()),
+    )
+    .title("Mega Download")
+    .inner_size(720.0, 600.0)
+    .resizable(true)
+    .center()
+    .on_page_load(move |window, event| {
+        if event.event() == PageLoadEvent::Finished {
+            let _ = window.emit("mega-picker-open", payload.clone());
+        }
+    })
+    .build()
+    .map_err(|e| e.to_string())?;
+
+    let _ = window.show();
+    let _ = window.set_focus();
+    Ok(())
+}
+
+/// Response for Mega content
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MegaContentResponse {
+    files: Vec<MegaFile>,
+    folders: Vec<MegaFile>,
 }
 
 fn main() {
@@ -1185,6 +2458,10 @@ fn main() {
                 download_dir = default_dir;
                 std::fs::create_dir_all(&download_dir)?;
             }
+            let browser_home = stored
+                .browser_home
+                .and_then(|home| normalize_home_input(&home).ok())
+                .filter(|home| !home.is_empty());
 
             let engine = Downloader::with_user_agent(USER_AGENT)?;
             app.manage(AppState {
@@ -1196,6 +2473,37 @@ fn main() {
                 history: Mutex::new(history),
                 history_path,
                 torrent_engine: Arc::new(tokio::sync::OnceCell::new()),
+                browser_home: Mutex::new(browser_home),
+                browser: Mutex::new(BrowserState::default()),
+                pending: Mutex::new(VecDeque::new()),
+                pending_seq: AtomicU64::new(1),
+                telegram_downloader: Arc::new(tokio::sync::OnceCell::new()),
+                mega_downloader: Arc::new(tokio::sync::OnceCell::new()),
+                telegram_auth: Arc::new(Mutex::new(None)),
+                telegram_temp_dir: Arc::new(Mutex::new(None)),
+            });
+
+            // Initialize Telegram downloader
+            let app_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                if let Ok(downloader) = TelegramDownloader::new() {
+                    let _ = app_handle
+                        .state::<AppState>()
+                        .telegram_downloader
+                        .set(downloader);
+                } else {
+                    eprintln!("telegram: tdln binary not found; Telegram downloads are disabled");
+                }
+            });
+
+            // Initialize Mega downloader
+            let app_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let downloader = MegaDownloader::new();
+                let _ = app_handle
+                    .state::<AppState>()
+                    .mega_downloader
+                    .set(downloader);
             });
 
             spawn_bridge(app.handle().clone());
@@ -1216,12 +2524,59 @@ fn main() {
             remove_history,
             clear_history,
             open_browser,
+            browser_tabs,
+            browser_new_tab,
+            browser_close_tab,
+            browser_switch_tab,
             browser_navigate,
             browser_back,
             browser_forward,
             browser_reload,
-            browser_go_home
+            browser_go_home,
+            set_browser_home,
+            get_pending,
+            confirm_pending,
+            cancel_pending,
+            get_telegram_media,
+            download_telegram_files,
+            open_telegram_picker,
+            get_mega_content,
+            download_mega_files,
+            open_mega_picker,
+            get_telegram_auth_status,
+            telegram_login,
+            telegram_logout,
+            set_telegram_temp_dir,
+            get_telegram_temp_dir
         ])
         .run(tauri::generate_context!())
         .expect("error while running the download manager");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_telegram_post_links() {
+        assert!(is_telegram_link("https://t.me/channel/123"));
+        assert!(is_telegram_link("https://telegram.me/c/123456/99"));
+        assert!(!is_telegram_link("https://t.me/channel"));
+        assert!(!is_telegram_link("https://example.com/channel/123"));
+    }
+
+    #[test]
+    fn detects_mega_links() {
+        assert!(is_mega_link("https://mega.nz/file/ABC123#key"));
+        assert!(is_mega_link("https://mega.nz/folder/ABC123#key"));
+        assert!(is_mega_link("https://mega.nz/#!ABC123!key"));
+        assert!(!is_mega_link("https://mega.nz/pricing"));
+        assert!(!is_mega_link("https://example.com/file/ABC123#key"));
+    }
+
+    #[test]
+    fn normalizes_categories() {
+        assert_eq!(normalize_category("archive").as_deref(), Some("archive"));
+        assert_eq!(normalize_category("nonsense"), None);
+    }
 }

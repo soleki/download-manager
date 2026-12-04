@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Telegram Media</title>
+    <link rel="stylesheet" href="telegram-picker.css" />
+  </head>
+  <body>
+    <main class="dialog">
+      <header class="head">
+        <div class="icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+            stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+          </svg>
+        </div>
+        <div class="titles">
+          <h1>Telegram Media Found</h1>
+          <p id="source-info">Select files to download</p>
+        </div>
+        <span id="counter" class="counter" hidden></span>
+      </header>
+
+      <div class="files-container" id="files-container">
+        <div class="toolbar">
+          <div class="selection-info" id="selection-info">0 of 0 files selected</div>
+          <div class="toolbar-actions">
+            <button id="select-all" class="ghost" type="button">Select All</button>
+            <button id="deselect-all" class="ghost" type="button">Deselect All</button>
+          </div>
+        </div>
+
+        <ul class="file-list" id="file-list" role="listbox" aria-label="Telegram media files"></ul>
+      </div>
+
+      <div class="field folder-field">
+        <label for="folder">Save to</label>
+        <div class="folder-row">
+          <input id="folder" type="text" spellcheck="false" />
+          <button id="browse" class="ghost" type="button">Browse…</button>
+        </div>
+      </div>
+
+      <p id="error" class="error" hidden></p>
+
+      <footer class="actions">
+        <button id="cancel" class="ghost" type="button">Cancel</button>
+        <button id="start" class="primary" type="button">Download Selected</button>
+      </footer>
+    </main>
+    <script src="telegram-picker.js"></script>
+  </body>
+</html>

@@ -7,5 +7,10 @@ node_modules/
 dist/
 .DS_Store
 
+# Local reference downloads / bundled tools (not source)
+telegram download/
+mega download/
+.tmp-test/
+
 # Tauri generated schemas
 app/src-tauri/gen/schemas/

@@ -17,7 +17,7 @@ const els = {
   bridgeLabel: document.getElementById("bridge-label"),
   views: document.getElementById("views"),
   tabs: document.getElementById("tabs"),
-  historyTabs: document.getElementById("history-tabs"),
+  categoryTabs: document.getElementById("category-tabs"),
   clearHistory: document.getElementById("clear-history"),
   downloadStats: document.getElementById("download-stats"),
   historySummary: document.getElementById("history-summary"),
@@ -30,8 +30,9 @@ const els = {
 
 const jobs = new Map();
 const rows = new Map();
+const historyRows = new Map();
 let filter = "all";
-let view = "downloads";
+let view = "history";
 let history = [];
 let historyFilter = "all";
 let downloadDir = "";
@@ -52,7 +53,7 @@ const CATEGORY_LABELS = {
   audio: "Audio",
   image: "Image",
   document: "Document",
-  archive: "Archive",
+  archive: "Compressed",
   program: "Program",
   torrent: "Torrent",
   other: "Other",
@@ -61,6 +62,8 @@ const SOURCE_LABELS = {
   app: "App",
   extension: "Extension",
   browser: "Browser",
+  telegram: "Telegram",
+  mega: "Mega",
 };
 
 function svg(inner) {
@@ -152,10 +155,26 @@ function isActive(job) {
 }
 
 function matches(job) {
-  if (filter === "all") return true;
-  if (filter === "torrent") return job.kind === "torrent";
-  if (filter === "downloading") return isActive(job);
-  return job.state === filter;
+  // Filter by state
+  if (filter === "all") {
+    // In "all" view, show everything
+  } else if (filter === "torrent") {
+    if (job.kind !== "torrent") return false;
+  } else if (filter === "downloading") {
+    if (!isActive(job)) return false;
+  } else if (filter === "completed") {
+    if (job.state !== "completed") return false;
+  } else if (filter === "paused") {
+    if (job.state !== "paused") return false;
+  } else if (filter === "error") {
+    if (job.state !== "error") return false;
+  }
+
+  // Filter by view (active/completed)
+  if (view === "active" && !isActive(job)) return false;
+  if (view === "completed" && job.state !== "completed") return false;
+
+  return true;
 }
 
 function progressPercent(job) {
@@ -212,14 +231,20 @@ function createRow(job) {
   fill.className = "progress-fill";
   progress.append(fill);
 
+  // IDM-style meta: size, status, time left, speed
   const meta = document.createElement("div");
   meta.className = "job-meta";
-  const bytes = document.createElement("span");
+  const size = document.createElement("span");
+  size.className = "meta-size";
+  const status = document.createElement("span");
+  status.className = "meta-status";
+  const timeLeft = document.createElement("span");
+  timeLeft.className = "meta-timeleft";
   const speed = document.createElement("span");
-  const eta = document.createElement("span");
+  speed.className = "meta-speed";
   const error = document.createElement("span");
   error.className = "meta-error";
-  meta.append(bytes, speed, eta, error);
+  meta.append(size, status, timeLeft, speed, error);
 
   main.append(head, url, progress, meta);
 
@@ -233,7 +258,7 @@ function createRow(job) {
 
   root.append(icon, main, actions);
 
-  return { root, icon, name, badge, url, fill, bytes, speed, eta, error, pause, resume, folder };
+  return { root, icon, name, badge, url, fill, size, status, timeLeft, speed, error, pause, resume, folder };
 }
 
 function updateRow(row, job) {
@@ -257,15 +282,24 @@ function updateRow(row, job) {
   row.fill.style.width = `${progressPercent(job).toFixed(1)}%`;
   row.fill.className = `progress-fill ${job.state}`;
 
+  // IDM-style: Size (downloaded/total)
   const total = job.total > 0 ? ` / ${formatBytes(job.total)}` : "";
-  setText(row.bytes, `${formatBytes(job.downloaded)}${total}`);
+  setText(row.size, `${formatBytes(job.downloaded)}${total}`);
 
-  const speed = isActive(job) ? formatSpeed(job.speedBps) : "";
-  setText(row.speed, speed);
+  // IDM-style: Status
+  const statusText = STATE_LABELS[job.state] || job.state;
+  setText(row.status, statusText);
+  row.status.className = `meta-status ${job.state}`;
 
+  // IDM-style: Time left (ETA for active downloads)
   const eta = isActive(job) ? formatEta(job.etaSecs) : "";
-  setText(row.eta, eta ? `ETA ${eta}` : "");
+  setText(row.timeLeft, eta ? `Time left: ${eta}` : "");
 
+  // IDM-style: Speed
+  const speedText = isActive(job) ? formatSpeed(job.speedBps) : "";
+  setText(row.speed, speedText);
+
+  // Error
   const error = job.error || "";
   setText(row.error, error);
   row.error.title = error;
@@ -287,9 +321,9 @@ function updateStats() {
 
 function updateEmptyMessage() {
   if (view === "history") {
-    if (history.length === 0) {
-      els.emptyTitle.textContent = "No downloads in history";
-      els.emptyText.textContent = "Completed downloads will be listed here.";
+    if (visibleHistory().length === 0) {
+      els.emptyTitle.textContent = "No downloads yet";
+      els.emptyText.textContent = "Paste a link or magnet above to get started.";
     } else {
       els.emptyTitle.textContent = "Nothing in this category";
       els.emptyText.textContent = "Try a different category filter.";
@@ -344,11 +378,30 @@ function syncJobs() {
     if (!visible.has(child)) child.remove();
   }
 
-  if (view === "downloads") {
+  const showEmpty = view === "all" || view === "active" || view === "completed";
+  if (showEmpty) {
     setHidden(els.empty, list.length > 0);
     updateEmptyMessage();
   }
   updateStats();
+}
+
+const CATEGORY_EXTENSIONS = {
+  video: ["mp4", "m4v", "mkv", "webm", "mov", "avi", "flv", "ts", "mpg", "mpeg", "wmv", "3gp"],
+  audio: ["mp3", "m4a", "aac", "flac", "wav", "ogg", "opus", "wma"],
+  image: ["jpg", "jpeg", "png", "gif", "webp", "avif", "bmp", "svg", "tiff", "ico"],
+  document: ["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "csv", "epub", "rtf", "odt", "ods"],
+  archive: ["zip", "rar", "7z", "tar", "gz", "bz2", "xz", "zst", "iso"],
+  program: ["exe", "msi", "apk", "dmg", "deb", "rpm", "appimage", "bin"],
+};
+
+function categoryFor(name, kind) {
+  const dot = (name || "").lastIndexOf(".");
+  const ext = dot >= 0 ? name.slice(dot + 1).toLowerCase() : "";
+  for (const [category, extensions] of Object.entries(CATEGORY_EXTENSIONS)) {
+    if (extensions.includes(ext)) return category;
+  }
+  return kind === "torrent" ? "torrent" : "other";
 }
 
 function createHistoryRow(entry) {
@@ -370,15 +423,29 @@ function createHistoryRow(entry) {
   name.textContent = entry.name || "";
   name.title = entry.path || entry.name || "";
   const badge = document.createElement("span");
-  badge.className = "badge category-badge";
-  badge.textContent = CATEGORY_LABELS[entry.category] || "Other";
+  badge.className = "badge completed";
+  badge.textContent = "Completed";
   head.append(name, badge);
 
+  // IDM-style meta for history: size, status, date, source
   const meta = document.createElement("div");
   meta.className = "job-meta history-meta";
-  const source = SOURCE_LABELS[entry.source] || "App";
-  const parts = [formatBytes(entry.size), formatDate(entry.completedAt), source].filter(Boolean);
-  meta.textContent = parts.join(" · ");
+  const size = document.createElement("span");
+  size.className = "meta-size";
+  const status = document.createElement("span");
+  status.className = "meta-status completed";
+  const date = document.createElement("span");
+  date.className = "meta-date";
+  const source = document.createElement("span");
+  source.className = "meta-source";
+  const error = document.createElement("span");
+  error.className = "meta-error";
+  meta.append(size, status, date, source, error);
+
+  setText(size, formatBytes(entry.size));
+  setText(status, "Completed");
+  setText(date, formatDate(entry.completedAt));
+  setText(source, SOURCE_LABELS[entry.source] || "App");
 
   const path = document.createElement("div");
   path.className = "job-url history-path";
@@ -398,20 +465,102 @@ function createHistoryRow(entry) {
   actions.append(open, folder, remove);
 
   root.append(icon, main, actions);
-  return root;
+  return { type: "history", root, icon, name, badge, meta, path, open, folder, remove };
+}
+
+function unifiedEntries() {
+  const items = [];
+
+  // Get paths of history entries to avoid duplicates
+  const historyPaths = new Set(history.map(e => e.path));
+
+  // Active downloads (not completed) - sorted by start time (newest first)
+  const activeJobs = [...jobs.values()].filter(job => job.state !== "completed");
+  activeJobs.sort((a, b) => Number(b.startedAt) - Number(a.startedAt));
+  for (const job of activeJobs) {
+    items.push({
+      type: "job",
+      key: `job:${job.id}`,
+      id: job.id,
+      time: Number(job.startedAt) || 0,
+      category: categoryFor(job.name, job.kind),
+      job,
+      isActive: true,
+    });
+  }
+
+  // Completed jobs that are NOT yet in history
+  const completedJobs = [...jobs.values()].filter(job => job.state === "completed" && job.path && !historyPaths.has(job.path));
+  for (const job of completedJobs) {
+    items.push({
+      type: "job",
+      key: `job:${job.id}`,
+      id: job.id,
+      time: Number(job.startedAt) || 0,
+      category: categoryFor(job.name, job.kind),
+      job,
+      isActive: false,
+    });
+  }
+
+  // History entries (most recent first) - these represent completed downloads
+  for (const entry of history) {
+    items.push({
+      type: "history",
+      key: `history:${entry.id}`,
+      id: entry.id,
+      time: (Number(entry.completedAt) || 0) * 1000,
+      category: entry.category || "other",
+      entry,
+    });
+  }
+
+  // IDM-style list: oldest at the top, newest arrivals at the bottom.
+  items.sort((a, b) => a.time - b.time);
+  return items;
 }
 
 function visibleHistory() {
-  return history
-    .filter((entry) => historyFilter === "all" || entry.category === historyFilter)
-    .sort((a, b) => Number(b.completedAt) - Number(a.completedAt));
+  // Show all downloads (active + completed + history) by default.
+  return unifiedEntries()
+    .filter((item) => historyFilter === "all" || item.category === historyFilter);
 }
 
-function renderHistory() {
+function syncHistory() {
   const list = visibleHistory();
-  const fragment = document.createDocumentFragment();
-  for (const entry of list) fragment.append(createHistoryRow(entry));
-  els.history.replaceChildren(fragment);
+  const wanted = new Set(list.map((item) => item.key));
+
+  for (const [key, row] of historyRows) {
+    if (!wanted.has(key)) {
+      row.root.remove();
+      historyRows.delete(key);
+    }
+  }
+
+  const previousLast = els.history.lastElementChild?.dataset.key || "";
+  let cursor = els.history.firstChild;
+
+  for (const item of list) {
+    let row = historyRows.get(item.key);
+    if (!row) {
+      row = item.type === "job" ? createRow(item.job) : createHistoryRow(item.entry);
+      row.root.dataset.key = item.key;
+      historyRows.set(item.key, row);
+    }
+    if (item.type === "job") updateRow(row, item.job);
+
+    if (row.root !== cursor) els.history.insertBefore(row.root, cursor);
+    cursor = row.root.nextSibling;
+  }
+
+  for (const child of [...els.history.children]) {
+    if (!child.dataset.key || !wanted.has(child.dataset.key)) child.remove();
+  }
+
+  const lastKey = els.history.lastElementChild?.dataset.key || "";
+  if (lastKey && lastKey !== previousLast) {
+    els.history.scrollTop = els.history.scrollHeight;
+  }
 
   const total = history.reduce((sum, entry) => sum + (Number(entry.size) || 0), 0);
   const count = history.length;
@@ -425,11 +574,24 @@ function renderHistory() {
 }
 
 function applyView() {
+  const isAll = view === "all";
+  const isActive = view === "active";
+  const isCompleted = view === "completed";
   const isHistory = view === "history";
-  setHidden(els.jobs, isHistory);
-  setHidden(els.history, !isHistory);
-  setHidden(els.tabs, isHistory);
-  setHidden(els.historyTabs, !isHistory);
+
+  // Use history list container for unified views (all, history, completed)
+  const useUnifiedList = isAll || isHistory || isCompleted;
+
+  setHidden(els.jobs, useUnifiedList);
+  setHidden(els.history, !useUnifiedList);
+
+  // Show filter tabs (Downloading, Paused, etc.) for active-heavy views
+  const showFilterTabs = isAll || isActive || isCompleted;
+  setHidden(els.tabs, !showFilterTabs);
+
+  // Always show category tabs
+  setHidden(els.categoryTabs, false);
+
   setHidden(els.downloadStats, isHistory);
   setHidden(els.historySummary, !isHistory);
   setHidden(els.clearHistory, !isHistory);
@@ -438,10 +600,14 @@ function applyView() {
     button.classList.toggle("active", button.dataset.view === view);
   }
 
-  if (isHistory) renderHistory();
-  else syncJobs();
+  if (useUnifiedList) {
+    syncHistory();
+  } else {
+    syncJobs();
+  }
 
-  setHidden(els.empty, isHistory ? visibleHistory().length > 0 : [...jobs.values()].filter(matches).length > 0);
+  const visible = useUnifiedList ? visibleHistory() : [...jobs.values()].filter(matches);
+  setHidden(els.empty, visible.length > 0);
   updateEmptyMessage();
 }
 
@@ -469,7 +635,7 @@ function applySettings(settings) {
 async function loadHistory() {
   try {
     history = await invoke("get_history");
-    renderHistory();
+    syncHistory();
     if (view === "history") {
       setHidden(els.empty, visibleHistory().length > 0);
       updateEmptyMessage();
@@ -573,14 +739,18 @@ els.tabs.addEventListener("click", (event) => {
   syncJobs();
 });
 
-els.historyTabs.addEventListener("click", (event) => {
+els.categoryTabs.addEventListener("click", (event) => {
   const button = event.target.closest("button[data-category]");
   if (!button) return;
   historyFilter = button.dataset.category;
-  for (const child of els.historyTabs.children) {
+  for (const child of els.categoryTabs.children) {
     child.classList.toggle("active", child === button);
   }
-  renderHistory();
+  if (view === "history" || view === "all" || view === "completed") {
+    syncHistory();
+  } else {
+    syncJobs();
+  }
   setHidden(els.empty, visibleHistory().length > 0);
   updateEmptyMessage();
 });
@@ -602,7 +772,7 @@ els.clearHistory.addEventListener("click", async () => {
   if (!ok) return;
   try {
     history = await invoke("clear_history");
-    renderHistory();
+    syncHistory();
     setHidden(els.empty, visibleHistory().length > 0);
     updateEmptyMessage();
     toast("History cleared", "ok");
@@ -638,25 +808,40 @@ els.jobs.addEventListener("click", async (event) => {
 });
 
 els.history.addEventListener("click", async (event) => {
-  const button = event.target.closest("button[data-haction]");
+  const button = event.target.closest("button");
   if (!button || button.disabled) return;
 
   const row = button.closest(".job");
-  const id = row?.dataset.id;
-  const entry = history.find((item) => item.id === id);
-  if (!entry) return;
+  const key = row?.dataset.key || "";
+  const [type, ...rest] = key.split(":");
+  const id = rest.join(":");
+  if (!type || !id) return;
 
   button.disabled = true;
   try {
-    if (button.dataset.haction === "open") {
-      await invoke("open_file", { path: entry.path });
-    } else if (button.dataset.haction === "folder") {
-      await invoke("reveal_path", { path: entry.path });
-    } else if (button.dataset.haction === "remove") {
-      history = await invoke("remove_history", { id });
-      renderHistory();
-      setHidden(els.empty, visibleHistory().length > 0);
-      updateEmptyMessage();
+    if (type === "job") {
+      if (button.dataset.action === "pause") {
+        await invoke("pause_job", { id });
+      } else if (button.dataset.action === "resume") {
+        await invoke("resume_job", { id });
+      } else if (button.dataset.action === "folder") {
+        await invoke("open_folder", { id });
+      } else if (button.dataset.action === "remove") {
+        await invoke("remove_job", { id, deleteFiles: false });
+      }
+    } else {
+      const entry = history.find((item) => item.id === id);
+      if (!entry) return;
+      if (button.dataset.haction === "open") {
+        await invoke("open_file", { path: entry.path });
+      } else if (button.dataset.haction === "folder") {
+        await invoke("reveal_path", { path: entry.path });
+      } else if (button.dataset.haction === "remove") {
+        history = await invoke("remove_history", { id });
+        syncHistory();
+        setHidden(els.empty, visibleHistory().length > 0);
+        updateEmptyMessage();
+      }
     }
   } catch (err) {
     toast(errorText(err), "bad");
@@ -668,7 +853,10 @@ els.history.addEventListener("click", async (event) => {
 els.history.addEventListener("dblclick", async (event) => {
   if (event.target.closest("button")) return;
   const row = event.target.closest(".job");
-  const entry = row && history.find((item) => item.id === row.dataset.id);
+  const key = row?.dataset.key || "";
+  const [type, ...rest] = key.split(":");
+  if (type !== "history") return;
+  const entry = history.find((item) => item.id === rest.join(":"));
   if (!entry) return;
   try {
     await invoke("open_file", { path: entry.path });
@@ -694,12 +882,16 @@ els.history.addEventListener("dblclick", async (event) => {
       const job = event.payload;
       if (!job || !job.id) return;
       jobs.set(job.id, job);
-      syncJobs();
+      const useUnified = view === "all" || view === "history" || view === "completed";
+      if (useUnified) syncHistory();
+      else syncJobs();
     });
 
     await listen("job-removed", (event) => {
       jobs.delete(event.payload);
-      syncJobs();
+      const useUnified = view === "all" || view === "history" || view === "completed";
+      if (useUnified) syncHistory();
+      else syncJobs();
     });
 
     await listen("history-updated", () => {
