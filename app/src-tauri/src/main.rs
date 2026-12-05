@@ -55,6 +55,17 @@ struct AppState {
     mega_downloader: Arc<tokio::sync::OnceCell<MegaDownloader>>,
     telegram_auth: Arc<Mutex<Option<TelegramAuthState>>>,
     telegram_temp_dir: Arc<Mutex<Option<PathBuf>>>,
+    pending_telegram_picker: Mutex<Option<PickerRequest>>,
+    pending_mega_picker: Mutex<Option<PickerRequest>>,
+}
+
+/// Payload for a pending Telegram or Mega picker window. The frontend fetches
+/// this on startup so opening the window never races the event listener.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PickerRequest {
+    url: String,
+    download_dir: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -384,7 +395,7 @@ fn is_mega_link(url: &str) -> bool {
         || path.starts_with("/folder/")
         || parsed
             .fragment()
-            .map(|f| f.starts_with('!'))
+            .map(|f| f.starts_with('!') || f.starts_with("F!") || f.starts_with("N!"))
             .unwrap_or(false)
 }
 
@@ -771,8 +782,8 @@ async fn spawn_telegram_download(app: AppHandle, id: String, url: String) -> Res
     let st = app.state::<AppState>();
     let downloader = st
         .telegram_downloader
-        .get()
-        .ok_or("Telegram downloader not initialized")?;
+        .get_or_try_init(|| async { TelegramDownloader::new().map_err(|e| e.to_string()) })
+        .await?;
 
     // Get the job to find dest_dir
     let dest_dir = {
@@ -2117,8 +2128,8 @@ async fn get_telegram_media(app: AppHandle, url: String) -> Result<Vec<TelegramM
     let st = app.state::<AppState>();
     let downloader = st
         .telegram_downloader
-        .get()
-        .ok_or("Telegram downloader not initialized")?;
+        .get_or_try_init(|| async { TelegramDownloader::new().map_err(|e| e.to_string()) })
+        .await?;
     downloader
         .extract_media_from_url(&url)
         .await
@@ -2136,8 +2147,8 @@ async fn download_telegram_files(
     let st = app.state::<AppState>();
     let downloader = st
         .telegram_downloader
-        .get()
-        .ok_or("Telegram downloader not initialized")?;
+        .get_or_try_init(|| async { TelegramDownloader::new().map_err(|e| e.to_string()) })
+        .await?;
 
     let options = TelegramDownloadOptions {
         output_dir: PathBuf::from(dest_dir),
@@ -2174,16 +2185,22 @@ async fn open_telegram_picker(
     url: String,
     download_dir: Option<String>,
 ) -> Result<(), String> {
-    let payload = serde_json::json!({
-        "url": url,
-        "downloadDir": download_dir.unwrap_or_default()
-    });
+    let request = PickerRequest {
+        url,
+        download_dir: download_dir.unwrap_or_default(),
+    };
+    {
+        let st = app.state::<AppState>();
+        *st.pending_telegram_picker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(request.clone());
+    }
 
     if let Some(window) = app.get_webview_window("telegram-picker") {
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
-        let _ = window.emit("telegram-picker-open", payload);
+        let _ = window.emit("telegram-picker-open", request);
         return Ok(());
     }
 
@@ -2196,11 +2213,6 @@ async fn open_telegram_picker(
     .inner_size(720.0, 600.0)
     .resizable(true)
     .center()
-    .on_page_load(move |window, event| {
-        if event.event() == PageLoadEvent::Finished {
-            let _ = window.emit("telegram-picker-open", payload.clone());
-        }
-    })
     .build()
     .map_err(|e| e.to_string())?;
 
@@ -2231,8 +2243,8 @@ async fn telegram_login(
     let state = app.state::<AppState>();
     let downloader = state
         .telegram_downloader
-        .get()
-        .ok_or("Telegram downloader not initialized")?;
+        .get_or_try_init(|| async { TelegramDownloader::new().map_err(|e| e.to_string()) })
+        .await?;
 
     let namespace = namespace.unwrap_or_else(|| "default".to_string());
 
@@ -2261,8 +2273,8 @@ async fn telegram_logout(app: AppHandle) -> Result<(), String> {
     let state = app.state::<AppState>();
     let downloader = state
         .telegram_downloader
-        .get()
-        .ok_or("Telegram downloader not initialized")?;
+        .get_or_try_init(|| async { TelegramDownloader::new().map_err(|e| e.to_string()) })
+        .await?;
 
     let _ = downloader.tdln_logout().await.map_err(|e| e.to_string())?;
 
@@ -2316,8 +2328,8 @@ async fn get_mega_content(app: AppHandle, url: String) -> Result<MegaContentResp
     let st = app.state::<AppState>();
     let downloader = st
         .mega_downloader
-        .get()
-        .ok_or("Mega downloader not initialized")?;
+        .get_or_init(|| async { MegaDownloader::new() })
+        .await;
 
     let files = downloader
         .get_public_link_info(&url)
@@ -2345,8 +2357,8 @@ async fn download_mega_files(
     let st = app.state::<AppState>();
     let downloader = st
         .mega_downloader
-        .get()
-        .ok_or("Mega downloader not initialized")?;
+        .get_or_init(|| async { MegaDownloader::new() })
+        .await;
 
     let selected_handles: Vec<String> = files
         .iter()
@@ -2383,16 +2395,22 @@ async fn open_mega_picker(
     url: String,
     download_dir: Option<String>,
 ) -> Result<(), String> {
-    let payload = serde_json::json!({
-        "url": url,
-        "downloadDir": download_dir.unwrap_or_default()
-    });
+    let request = PickerRequest {
+        url,
+        download_dir: download_dir.unwrap_or_default(),
+    };
+    {
+        let st = app.state::<AppState>();
+        *st.pending_mega_picker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(request.clone());
+    }
 
     if let Some(window) = app.get_webview_window("mega-picker") {
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
-        let _ = window.emit("mega-picker-open", payload);
+        let _ = window.emit("mega-picker-open", request);
         return Ok(());
     }
 
@@ -2405,17 +2423,34 @@ async fn open_mega_picker(
     .inner_size(720.0, 600.0)
     .resizable(true)
     .center()
-    .on_page_load(move |window, event| {
-        if event.event() == PageLoadEvent::Finished {
-            let _ = window.emit("mega-picker-open", payload.clone());
-        }
-    })
     .build()
     .map_err(|e| e.to_string())?;
 
     let _ = window.show();
     let _ = window.set_focus();
     Ok(())
+}
+
+#[tauri::command]
+fn get_pending_telegram_picker(app: AppHandle) -> Option<PickerRequest> {
+    let st = app.state::<AppState>();
+    let pending = st
+        .pending_telegram_picker
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    pending
+}
+
+#[tauri::command]
+fn get_pending_mega_picker(app: AppHandle) -> Option<PickerRequest> {
+    let st = app.state::<AppState>();
+    let pending = st
+        .pending_mega_picker
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    pending
 }
 
 /// Response for Mega content
@@ -2481,6 +2516,8 @@ fn main() {
                 mega_downloader: Arc::new(tokio::sync::OnceCell::new()),
                 telegram_auth: Arc::new(Mutex::new(None)),
                 telegram_temp_dir: Arc::new(Mutex::new(None)),
+                pending_telegram_picker: Mutex::new(None),
+                pending_mega_picker: Mutex::new(None),
             });
 
             // Initialize Telegram downloader
@@ -2540,9 +2577,11 @@ fn main() {
             get_telegram_media,
             download_telegram_files,
             open_telegram_picker,
+            get_pending_telegram_picker,
             get_mega_content,
             download_mega_files,
             open_mega_picker,
+            get_pending_mega_picker,
             get_telegram_auth_status,
             telegram_login,
             telegram_logout,

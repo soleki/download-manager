@@ -4,10 +4,10 @@
 //! and download them using the tdln binary which uses tdlib (Telegram Database Library).
 //! This provides proper Telegram API access with authentication, unlike web scrapers.
 
-use std::collections::HashMap;
-use std::path::PathBuf;
-use std::process::Command;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -73,11 +73,17 @@ pub struct TelegramDownloadOptions {
 #[allow(dead_code)]
 #[derive(Debug, Deserialize)]
 struct TdlnDownloadResult {
+    #[serde(default)]
     completed: Vec<TdlnCompletedFile>,
+    #[serde(default)]
     skipped_existing: u64,
+    #[serde(default)]
     skipped_filtered: u64,
+    #[serde(default)]
     skipped_deleted: u64,
+    #[serde(default)]
     deleted_ids: Vec<String>,
+    #[serde(default)]
     failed: Vec<TdlnFailedFile>,
 }
 
@@ -97,11 +103,14 @@ struct TdlnFailedFile {
     error: String,
 }
 
-/// Export file structure from tdln chat export
+/// Export file structure from tdln chat export. The `file` field is usually a
+/// plain filename string, but older/raw exports may use an object.
 #[allow(dead_code)]
 #[derive(Debug, Deserialize)]
 struct TdlnExportFile {
+    #[serde(default)]
     id: i64,
+    #[serde(default)]
     messages: Vec<TdlnExportMessage>,
 }
 
@@ -109,23 +118,18 @@ struct TdlnExportFile {
 #[derive(Debug, Deserialize)]
 struct TdlnExportMessage {
     id: i64,
+    #[serde(default)]
     date: i64,
-    #[serde(rename = "type")]
+    #[serde(default, rename = "type")]
     type_: String,
+    #[serde(default)]
     media_type: Option<String>,
-    file: Option<TdlnExportFileInfo>,
+    #[serde(default)]
+    file: Option<serde_json::Value>,
+    #[serde(default)]
     text: Option<String>,
+    #[serde(default)]
     caption: Option<String>,
-}
-
-#[allow(dead_code)]
-#[derive(Debug, Deserialize)]
-struct TdlnExportFileInfo {
-    name: Option<String>,
-    size: Option<u64>,
-    mime_type: Option<String>,
-    path: Option<String>,
-    file_id: Option<String>,
 }
 
 /// Chat list item
@@ -177,53 +181,208 @@ impl TelegramDownloader {
     }
 
     fn find_tdln_binary() -> Result<PathBuf> {
-        // Check if tdln is in PATH
-        if let Ok(output) = Command::new("tdln").arg("--version").output() {
-            if output.status.success() {
-                return Ok(PathBuf::from("tdln"));
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        let mut push = |dir: &Path| {
+            for name in ["tdln.exe", "tdln"] {
+                candidates.push(dir.join(name));
+            }
+            for folder in ["resources", "bin", "telegram download"] {
+                for name in ["tdln.exe", "tdln"] {
+                    candidates.push(dir.join(folder).join(name));
+                }
+            }
+        };
+
+        // Scan PATH directly: tdln does not implement `--version`, so probing
+        // with a command would reject a perfectly usable binary.
+        if let Some(paths) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&paths) {
+                push(&dir);
             }
         }
 
-        // Check common locations
-        let current_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let possible_paths = vec![
-            current_dir.join("tdln.exe"),
-            current_dir.join("tdln"),
-            current_dir.join("telegram download").join("tdln.exe"),
-            current_dir.join("telegram download").join("tdln"),
-            PathBuf::from("C:\\Program Files\\tdln\\tdln.exe"),
-            PathBuf::from("C:\\Program Files (x86)\\tdln\\tdln.exe"),
-        ];
+        if let Ok(current_dir) = std::env::current_dir() {
+            push(&current_dir);
+            let mut cursor = current_dir.as_path();
+            for _ in 0..4 {
+                if let Some(parent) = cursor.parent() {
+                    push(parent);
+                    cursor = parent;
+                }
+            }
+        }
 
-        for path in possible_paths {
-            if path.exists() {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                push(dir);
+                let mut cursor = dir;
+                for _ in 0..4 {
+                    if let Some(parent) = cursor.parent() {
+                        push(parent);
+                        cursor = parent;
+                    }
+                }
+            }
+        }
+
+        // Development fallback: the repository's provided tools folder.
+        if let Some(manifest_dir) = option_env!("CARGO_MANIFEST_DIR") {
+            let root = Path::new(manifest_dir).join("../..");
+            push(&root);
+        }
+
+        for path in [
+            "C:\\Program Files\\tdln\\tdln.exe",
+            "C:\\Program Files (x86)\\tdln\\tdln.exe",
+        ] {
+            candidates.push(PathBuf::from(path));
+        }
+
+        for path in candidates {
+            if path.is_file() {
                 return Ok(path);
             }
         }
 
         Err(TelegramError::BinaryNotFound(
-            "tdln binary not found. Please install TDL Next from https://github.com/beautifulrem/tdl-next or place tdln.exe in the application directory".into()
+            "tdln binary not found. Put tdln.exe next to the app, in a `telegram download` folder, or on PATH".into()
         ))
     }
 
-    /// Get media files from a Telegram URL using tdln chat export
+    async fn run_export(
+        &self,
+        chat_identifier: &str,
+        range: &str,
+        export_path: &Path,
+    ) -> Result<std::process::Output> {
+        const MAX_ATTEMPTS: u32 = 3;
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let output = TokioCommand::new(&self.tdln_path)
+                .args([
+                    "chat",
+                    "export",
+                    "-c",
+                    chat_identifier,
+                    "-T",
+                    "id",
+                    "-i",
+                    range,
+                ])
+                .arg("-o")
+                .arg(export_path)
+                .args(["--with-content", "--no-color"])
+                .output()
+                .await
+                .map_err(|e| TelegramError::ExecutionFailed(format!("Failed to run tdln: {e}")))?;
+
+            if output.status.success() || attempt >= MAX_ATTEMPTS {
+                return Ok(output);
+            }
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if !is_transient_network_error(&stderr) {
+                return Ok(output);
+            }
+            tokio::time::sleep(Duration::from_secs(u64::from(attempt) * 2)).await;
+        }
+    }
+
+    async fn run_download(&self, url: &str, output_dir: &str) -> Result<std::process::Output> {
+        const MAX_ATTEMPTS: u32 = 3;
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let output = TokioCommand::new(&self.tdln_path)
+                .args([
+                    "download",
+                    "--dir",
+                    output_dir,
+                    "--json",
+                    "--overwrite",
+                    "--no-color",
+                ])
+                .arg("--url")
+                .arg(url)
+                .output()
+                .await
+                .map_err(|e| {
+                    TelegramError::ExecutionFailed(format!("Failed to run tdln download: {e}"))
+                })?;
+
+            if output.status.success() || attempt >= MAX_ATTEMPTS {
+                return Ok(output);
+            }
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if !is_transient_network_error(&stderr) {
+                return Ok(output);
+            }
+            tokio::time::sleep(Duration::from_secs(u64::from(attempt) * 2)).await;
+        }
+    }
+
+    /// List the media in a Telegram post by exporting just that message.
     pub async fn extract_media_from_url(&self, url: &str) -> Result<Vec<TelegramMediaFile>> {
         let (chat_identifier, message_id) = Self::parse_telegram_url(url)?;
 
-        // Export the chat to get media info
-        let messages = self.export_chat_messages(&chat_identifier).await?;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let export_path =
+            std::env::temp_dir().join(format!("dm-telegram-{}-{stamp}.json", std::process::id()));
+        let range = format!("{message_id},{message_id}");
 
-        // Find the specific message
-        let message = messages
-            .iter()
-            .find(|m| m.id == message_id)
-            .ok_or_else(|| {
-                TelegramError::ChatNotFound(format!("Message {} not found in chat", message_id))
-            })?;
+        let output = self
+            .run_export(&chat_identifier, &range, &export_path)
+            .await?;
 
-        // Extract media from the message
+        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        if !output.status.success() {
+            let _ = tokio::fs::remove_file(&export_path).await;
+            return Err(TelegramError::ExecutionFailed(format!(
+                "tdln export failed: {}",
+                stderr.trim()
+            )));
+        }
+
+        let text = tokio::fs::read_to_string(&export_path).await.map_err(|e| {
+            TelegramError::ExecutionFailed(format!("tdln export failed: {e}. {stderr}"))
+        })?;
+        let _ = tokio::fs::remove_file(&export_path).await;
+
+        let text = text.trim_start_matches('\u{feff}');
+        let export = serde_json::from_str::<TdlnExportFile>(text)?;
         let mut media_files = Vec::new();
-        self.extract_media_from_tdln_message(message, &mut media_files)?;
+
+        for message in export.messages {
+            if let Some(value) = message.file.as_ref() {
+                let Some((file_name, file_size, mime_type)) = export_file_info(value) else {
+                    continue;
+                };
+                let mime_type = mime_type.unwrap_or_else(|| mime_for_name(&file_name).to_string());
+                media_files.push(TelegramMediaFile {
+                    id: message.id,
+                    message_id: message.id,
+                    file_name,
+                    file_size,
+                    mime_type,
+                    date: message.date,
+                    caption: message
+                        .caption
+                        .clone()
+                        .or_else(|| message.text.clone())
+                        .unwrap_or_default(),
+                    download_url: Some(url.to_string()),
+                    local_path: None,
+                    selected: true,
+                });
+            }
+        }
+
+        if media_files.is_empty() {
+            return Err(TelegramError::NoMedia);
+        }
 
         Ok(media_files)
     }
@@ -261,148 +420,74 @@ impl TelegramDownloader {
         ))
     }
 
-    async fn export_chat_messages(&self, chat_identifier: &str) -> Result<Vec<TdlnExportMessage>> {
-        // Use tdln to export chat messages
-        let output = TokioCommand::new(&self.tdln_path)
-            .args([
-                "chat",
-                "export",
-                "-c",
-                chat_identifier,
-                "-T",
-                "last",
-                "-i",
-                "100", // Limit to last 100 messages
-                "-o",
-                "-", // Output to stdout
-                "--with-content",
-                "--jsonl",
-            ])
-            .output()
-            .await
-            .map_err(|e| TelegramError::ExecutionFailed(format!("Failed to run tdln: {}", e)))?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(TelegramError::ExecutionFailed(format!(
-                "tdln export failed: {}",
-                stderr
-            )));
-        }
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let mut messages = Vec::new();
-
-        for line in stdout.lines() {
-            if line.trim().is_empty() {
-                continue;
-            }
-            match serde_json::from_str::<TdlnExportMessage>(line) {
-                Ok(msg) => messages.push(msg),
-                Err(_) => {
-                    // Try parsing as full export file
-                    if let Ok(export) = serde_json::from_str::<TdlnExportFile>(line) {
-                        messages.extend(export.messages);
-                    }
-                }
-            }
-        }
-
-        Ok(messages)
-    }
-
-    fn extract_media_from_tdln_message(
-        &self,
-        message: &TdlnExportMessage,
-        media_files: &mut Vec<TelegramMediaFile>,
-    ) -> Result<()> {
-        if let Some(file_info) = &message.file {
-            let file_name = file_info
-                .name
-                .clone()
-                .unwrap_or_else(|| format!("file_{}", message.id));
-            let mime_type = file_info
-                .mime_type
-                .clone()
-                .unwrap_or_else(|| "application/octet-stream".to_string());
-
-            // The file path from tdln export is the local cached path
-            let _download_url = file_info.path.clone();
-
-            media_files.push(TelegramMediaFile {
-                id: message.id,
-                message_id: message.id,
-                file_name,
-                file_size: file_info.size.unwrap_or(0) as i64,
-                mime_type,
-                date: message.date,
-                caption: message
-                    .caption
-                    .clone()
-                    .unwrap_or(message.text.clone().unwrap_or_default()),
-                download_url: file_info.path.clone(),
-                local_path: file_info.path.as_ref().map(PathBuf::from),
-                selected: true,
-            });
-        }
-
-        Ok(())
-    }
-
-    /// Download selected media files using tdln
+    /// Download the selected posts. Files that share a URL are downloaded
+    /// once. `--group` is intentionally not passed: it would download every
+    /// message in an album instead of just the linked post.
     pub async fn download_files(
         &self,
         files: Vec<TelegramMediaFile>,
         options: TelegramDownloadOptions,
     ) -> Result<Vec<TelegramMediaFile>> {
-        // Create output directory
         std::fs::create_dir_all(&options.output_dir)?;
+        let output_dir = options.output_dir.to_string_lossy().into_owned();
 
         let mut downloaded = Vec::new();
+        let mut seen_urls = HashSet::new();
 
-        // Use tdln download command for each file
-        // tdln can download from URLs directly
-        for mut file in files {
+        for file in files {
             if !file.selected {
                 continue;
             }
 
-            // Use tdln download command
-            let output = TokioCommand::new(&self.tdln_path)
-                .args([
-                    "download",
-                    "--dir",
-                    options.output_dir.to_str().unwrap(),
-                    "--json",
-                    "--overwrite",
-                ])
-                .arg("--url")
-                .arg(file.download_url.clone().unwrap_or_default())
-                .output()
-                .await
-                .map_err(|e| {
-                    TelegramError::ExecutionFailed(format!("Failed to run tdln download: {}", e))
-                })?;
+            let url = file.download_url.clone().unwrap_or_default();
+            if url.is_empty() || !seen_urls.insert(url.clone()) {
+                continue;
+            }
+
+            let output = self.run_download(&url, &output_dir).await?;
+
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
 
             if !output.status.success() {
-                let _stderr = String::from_utf8_lossy(&output.stderr);
-                continue; // Skip failed downloads
+                return Err(TelegramError::ExecutionFailed(format!(
+                    "tdln download failed: {}",
+                    stderr.trim()
+                )));
             }
 
-            // Parse JSON output
-            for line in String::from_utf8_lossy(&output.stdout).lines() {
-                if line.trim().is_empty() {
-                    continue;
-                }
-                if let Ok(result) = serde_json::from_str::<TdlnDownloadResult>(line) {
-                    for completed in result.completed {
-                        file.local_path = Some(PathBuf::from(&completed.destination));
-                        file.download_url = Some(completed.destination.clone());
-                    }
+            let mut completed_any = false;
+            let results = parse_download_results(&stdout);
+            for result in results {
+                for completed in result.completed {
+                    completed_any = true;
+                    let path = windows_path(&completed.destination);
+                    let name = path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("telegram-file")
+                        .to_string();
+                    downloaded.push(TelegramMediaFile {
+                        id: file.id,
+                        message_id: file.message_id,
+                        file_name: name.clone(),
+                        file_size: completed.total_bytes as i64,
+                        mime_type: mime_for_name(&name).to_string(),
+                        date: file.date,
+                        caption: file.caption.clone(),
+                        download_url: Some(url.clone()),
+                        local_path: Some(path),
+                        selected: true,
+                    });
                 }
             }
 
-            downloaded.push(file);
+            if !completed_any {
+                return Err(TelegramError::ExecutionFailed(format!(
+                    "tdln did not report a downloaded file. {}",
+                    stderr.trim()
+                )));
+            }
         }
 
         Ok(downloaded)
@@ -479,6 +564,104 @@ impl TelegramDownloader {
     }
 }
 
+/// tdln emits a pretty-printed JSON result (not JSONL). Some versions prefix
+/// it with log lines, so try the whole body first and then the outermost
+/// object before falling back to line-by-line parsing.
+fn parse_download_results(stdout: &str) -> Vec<TdlnDownloadResult> {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if let Ok(result) = serde_json::from_str::<TdlnDownloadResult>(trimmed) {
+        return vec![result];
+    }
+    if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}')) {
+        if start < end {
+            if let Ok(result) = serde_json::from_str::<TdlnDownloadResult>(&trimmed[start..=end]) {
+                return vec![result];
+            }
+        }
+    }
+    trimmed
+        .lines()
+        .filter_map(|line| serde_json::from_str::<TdlnDownloadResult>(line.trim()).ok())
+        .collect()
+}
+
+/// Read the `file` value of an exported message. tdln normally emits a plain
+/// filename string; raw exports may emit `{ "name": ..., "size": ... }`.
+fn export_file_info(value: &serde_json::Value) -> Option<(String, i64, Option<String>)> {
+    if let Some(name) = value.as_str() {
+        return Some((name.to_string(), 0, None));
+    }
+    let object = value.as_object()?;
+    let name = object
+        .get("name")
+        .or_else(|| object.get("file_name"))
+        .and_then(|value| value.as_str())?
+        .to_string();
+    let size = object
+        .get("size")
+        .and_then(|value| value.as_u64())
+        .unwrap_or(0) as i64;
+    let mime = object
+        .get("mime_type")
+        .and_then(|value| value.as_str())
+        .map(str::to_string);
+    Some((name, size, mime))
+}
+
+/// tdln reports Windows extended-length paths (`\\?\C:\...`). Store the
+/// normal path so Explorer, `open_file`, and history display behave.
+/// Telegram sometimes drops the first connection. Retry only these errors;
+/// authentication, missing chat, and other failures are surfaced immediately.
+fn is_transient_network_error(stderr: &str) -> bool {
+    let stderr = stderr.to_lowercase();
+    [
+        "transient disconnect",
+        "network/protocol error",
+        "connection attempt failed",
+        "connection reset",
+        "timed out",
+        "os error 10060",
+        "temporarily unavailable",
+    ]
+    .iter()
+    .any(|needle| stderr.contains(needle))
+}
+
+fn windows_path(destination: &str) -> PathBuf {
+    let trimmed = destination.strip_prefix(r"\\?\").unwrap_or(destination);
+    PathBuf::from(trimmed)
+}
+
+fn mime_for_name(name: &str) -> &'static str {
+    let extension = Path::new(name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match extension.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "mp4" | "m4v" => "video/mp4",
+        "mkv" => "video/x-matroska",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "flac" => "audio/flac",
+        "ogg" | "opus" => "audio/ogg",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        "rar" => "application/vnd.rar",
+        "7z" => "application/x-7z-compressed",
+        _ => "application/octet-stream",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -494,5 +677,17 @@ mod tests {
             TelegramDownloader::parse_telegram_url("https://t.me/c/123456789/98765").unwrap();
         assert_eq!(chat, "c/123456789");
         assert_eq!(msg, 98765);
+    }
+
+    #[test]
+    fn detects_transient_network_errors() {
+        assert!(is_transient_network_error(
+            "network/protocol error: transient disconnect: connection attempt failed"
+        ));
+        assert!(is_transient_network_error(
+            "A connection attempt failed because the connected party did not properly respond (os error 10060)"
+        ));
+        assert!(!is_transient_network_error("AUTH_KEY_UNREGISTERED"));
+        assert!(!is_transient_network_error("chat not found"));
     }
 }

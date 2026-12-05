@@ -173,8 +173,14 @@ chooses one destination folder. Completed files are added to History with source
 `telegram` or `mega`.
 
 Telegram support uses the `tdln` (TDL Next) binary: put `tdln.exe` on `PATH` or
-in `telegram download/`, and use the Telegram login commands for private
-content. Public MEGA file and folder links work without an account.
+in `telegram download/`. When that folder is present, the build copies the
+binary next to the app executable. Use the Telegram login commands for private
+content; public posts work anonymously. Transient Telegram disconnects are
+retried automatically. Public MEGA file and folder links work without an account.
+
+MEGA support is implemented natively in Rust (`dm-mega`): it talks to the MEGA
+API and performs the same client-side AES key/attribute/content decryption used
+by MegaBasterd, so no Java runtime or `.jar` is needed at runtime.
 
 
 The app also opens a loopback bridge on `127.0.0.1:6801` for the browser
@@ -228,6 +234,7 @@ files. Load `dist/chromium` via *Load unpacked* in a Chromium browser, or
 - Telegram support requires the `tdln` binary; public MEGA links need no
   account. Telegram downloads use `tdln` rather than the HTTP engine, so they do
   not support segmented resume inside the app (the picker reports completion and
-  adds the files to History).
+  adds the files to History). A dropped Telegram connection is retried up to
+  three times before the picker shows an error.
 - Telegram media extraction relies on `tdln` chat export. Files that expose no
   direct URL and no `tdln` login are skipped rather than guessed.

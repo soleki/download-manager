@@ -2,6 +2,7 @@ const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 
 const els = {
+  title: document.getElementById("picker-title"),
   fileList: document.getElementById("file-list"),
   selectionInfo: document.getElementById("selection-info"),
   selectAll: document.getElementById("select-all"),
@@ -17,6 +18,7 @@ const els = {
 
 let currentFiles = [];
 let currentUrl = "";
+let loadingUrl = "";
 let busy = false;
 
 function errorText(err) {
@@ -89,7 +91,14 @@ function renderFileItem(file, index) {
 
   const meta = document.createElement("div");
   meta.className = "file-meta";
-  meta.textContent = `${formatBytes(file.file_size)} · ${new Date(file.date * 1000).toLocaleDateString()}`;
+  const size =
+    Number(file.file_size) > 0
+      ? formatBytes(file.file_size)
+      : file.mime_type && file.mime_type !== "application/octet-stream"
+        ? file.mime_type
+        : "Telegram media";
+  const date = Number(file.date) > 0 ? new Date(file.date * 1000).toLocaleDateString() : "";
+  meta.textContent = date ? `${size} · ${date}` : size;
 
   info.append(name, meta);
 
@@ -161,22 +170,30 @@ async function startDownload() {
   els.start.disabled = true;
   els.cancel.disabled = true;
   showError("");
+  els.sourceInfo.textContent = "Downloading selected files…";
 
+  let success = false;
   try {
     const result = await invoke("download_telegram_files", {
       files: selectedFiles.map(f => ({ ...f, selected: true })),
       destDir: folder,
       url: currentUrl,
     });
-    // result would be array of downloaded paths
-    console.log("Downloaded:", result);
-    clear();
+    const count = Array.isArray(result) ? result.length : 0;
+    els.sourceInfo.textContent =
+      count > 0 ? `Downloaded ${count} file${count === 1 ? "" : "s"} to ${folder}` : "Download finished";
+    els.title.textContent = "Download Complete";
+    success = true;
   } catch (err) {
     showError(errorText(err));
   } finally {
     busy = false;
-    els.start.disabled = false;
     els.cancel.disabled = false;
+    if (success) {
+      els.start.disabled = true;
+    } else {
+      els.start.disabled = !currentFiles.some(f => f.selected);
+    }
   }
 }
 
@@ -193,8 +210,13 @@ async function cancel() {
 }
 
 async function loadTelegramMedia(url) {
+  if (loadingUrl === url) return;
+  loadingUrl = url;
   currentUrl = url;
-  showError("Loading Telegram media...");
+  els.title.textContent = "Loading Telegram post…";
+  els.sourceInfo.textContent = url;
+  els.counter.hidden = true;
+  showError("");
   els.start.disabled = true;
   els.cancel.disabled = true;
 
@@ -207,15 +229,19 @@ async function loadTelegramMedia(url) {
     }));
     renderFiles();
     updateSelectionInfo();
-    els.counter.hidden = false;
+    els.title.textContent = currentFiles.length ? "Telegram Media Found" : "No Media Found";
+    els.counter.hidden = currentFiles.length === 0;
     els.counter.textContent = `${currentFiles.length} file${currentFiles.length !== 1 ? "s" : ""} found`;
     els.sourceInfo.textContent = `Telegram: ${url}`;
-    showError("");
+    showError(currentFiles.length === 0 ? "No downloadable media was found in this post." : "");
     els.start.disabled = currentFiles.length === 0;
     els.cancel.disabled = false;
   } catch (err) {
-    showError(errorText(err));
     clear();
+    els.title.textContent = "Telegram Media";
+    showError(errorText(err));
+  } finally {
+    if (loadingUrl === url) loadingUrl = "";
   }
 }
 
@@ -249,7 +275,6 @@ document.addEventListener("keydown", (e) => {
 
 (async function init() {
   try {
-    // Listen for telegram-picker-open event
     await listen("telegram-picker-open", (event) => {
       const { url, downloadDir } = event.payload || {};
       if (url) {
@@ -257,6 +282,18 @@ document.addEventListener("keydown", (e) => {
         loadTelegramMedia(url);
       }
     });
+  } catch (err) {
+    showError(errorText(err));
+  }
+
+  // A freshly created window may have missed the open event; fetch the
+  // request that was stored when the picker was opened.
+  try {
+    const pending = await invoke("get_pending_telegram_picker");
+    if (pending?.url) {
+      if (pending.downloadDir) els.folder.value = pending.downloadDir;
+      loadTelegramMedia(pending.url);
+    }
   } catch (err) {
     showError(errorText(err));
   }

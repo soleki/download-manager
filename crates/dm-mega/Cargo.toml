@@ -1,6 +1,6 @@
 [package]
 name = "dm-mega"
-description = "Mega.nz downloader with file/folder selection"
+description = "Mega.nz public file/folder downloader with proper client-side crypto"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -14,6 +14,6 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 futures = "0.3"
 url = { workspace = true }
-percent-encoding = { workspace = true }
 base64 = "0.22"
-sha2 = "0.10"
+aes = "0.8"
+ctr = "0.9"

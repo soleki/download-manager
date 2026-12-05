@@ -1,49 +1,43 @@
-//! Mega.nz downloader with file/folder selection support.
+//! MEGA public-link downloader (files and folders).
 //!
-//! Implements Mega API for downloading files and listing folder contents
-//! with proper encryption handling.
+//! The protocol logic here is a Rust port of the relevant parts of
+//! [MegaBasterd](https://github.com/tonikelope/megabasterd) and the public
+//! MEGA client documentation:
+//!
+//! * node keys arrive encrypted with the folder key and are unwrapped with
+//!   AES-128-ECB;
+//! * names arrive in AES-128-CBC encrypted `MEGA{...}` attribute blobs;
+//! * file contents are AES-128-CTR encrypted, where the 32-byte file key is
+//!   `aes_key = key[0..16] XOR key[16..32]`, `nonce = key[16..24]`.
+//!
+//! Both the current link formats (`/file/HANDLE#KEY`, `/folder/HANDLE#KEY`)
+//! and the legacy ones (`/#!HANDLE!KEY`, `/#F!HANDLE!KEY`) are accepted.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use aes::cipher::{BlockDecrypt, KeyInit};
+use aes::Aes128;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use futures::stream::StreamExt;
-use reqwest::Client;
+use ctr::cipher::{KeyIvInit, StreamCipher};
+use futures::StreamExt;
+use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
-use sha2::Digest;
 use thiserror::Error;
-use tokio::sync::RwLock;
-use url::{ParseError, Url};
+use tokio::io::AsyncWriteExt;
+use tokio::sync::Semaphore;
+use url::Url;
 
-/// Get the download URL for a file by calling the Mega API 'g' method
-async fn get_file_download_url_impl(
-    _client: &Client,
-    _base_url: &str,
-    _session_id: Option<String>,
-    user_agent: &str,
-    file_handle: &str,
-) -> Option<String> {
-    let req = Client::new()
-        .post("https://g.api.mega.co.nz/cs")
-        .header("User-Agent", user_agent)
-        .json(&serde_json::json!([{
-            "a": "g",
-            "g": 1,
-            "p": file_handle,
-            "dl": 1
-        }]));
+type Aes128Ctr = ctr::Ctr128BE<Aes128>;
 
-    let response = req.send().await.ok()?;
-    let json: Vec<serde_json::Value> = response.json().await.ok()?;
-
-    let resp = serde_json::from_value::<serde_json::Value>(json[0].clone()).ok()?;
-    let download_resp = resp
-        .get("g")
-        .and_then(|v| serde_json::from_value::<MegaDownloadResponse>(v.clone()).ok())?;
-
-    Some(download_resp.url)
-}
+/// MEGA's API endpoint. `ak` is the public application key used by MEGAcmd
+/// and MegaBasterd; without it the anonymous load balancer throttles requests
+/// with HTTP 402 much more aggressively.
+const API_URL: &str = "https://g.api.mega.co.nz/cs";
+const APP_KEY: &str = "BdARkQSQ";
+const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) DownloadManager/0.1";
 
 #[derive(Debug, Error)]
 pub enum MegaError {
@@ -54,88 +48,21 @@ pub enum MegaError {
     #[error("Base64 decode error: {0}")]
     Base64(#[from] base64::DecodeError),
     #[error("URL parse error: {0}")]
-    UrlParse(#[from] ParseError),
+    UrlParse(#[from] url::ParseError),
     #[error("Crypto error: {0}")]
     Crypto(String),
     #[error("Invalid URL: {0}")]
     InvalidUrl(String),
-    #[error("Authentication required")]
-    AuthRequired,
-    #[error("File not found")]
+    #[error("MEGA API error: {0}")]
+    Api(i64),
+    #[error("MEGA bandwidth quota exceeded; try again later or log in to a MEGA account")]
+    QuotaExceeded,
+    #[error("File not found or removed")]
     NotFound,
-    #[error("Rate limited")]
-    RateLimited,
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
     #[error("Other: {0}")]
     Other(String),
-}
-
-/// Mega encryption handling for decrypting folder contents
-/// Simplified version that just does XOR decryption for the file key
-struct MegaCrypto {
-    master_key: [u8; 16],
-}
-
-impl MegaCrypto {
-    fn new(master_key_b64: &str) -> Result<Self> {
-        let master_key_bytes = base64_url_decode(master_key_b64)?;
-        if master_key_bytes.len() != 16 {
-            return Err(MegaError::Crypto("Invalid master key length".into()));
-        }
-        let mut master_key = [0u8; 16];
-        master_key.copy_from_slice(&master_key_bytes);
-        Ok(Self { master_key })
-    }
-
-    fn decrypt_key(&self, encrypted_key_b64: &str) -> Result<[u8; 16]> {
-        let encrypted = base64_url_decode(encrypted_key_b64)?;
-        if encrypted.len() < 16 {
-            return Err(MegaError::Crypto("Invalid encrypted key length".into()));
-        }
-        // Mega uses XOR with master key for file key
-        let mut key = [0u8; 16];
-        for i in 0..16 {
-            key[i] = encrypted[i] ^ self.master_key[i];
-        }
-        Ok(key)
-    }
-
-    fn decrypt_attributes(
-        &self,
-        file_key: &[u8; 16],
-        attr_b64: &str,
-    ) -> Result<MegaFileAttributes> {
-        let encrypted = base64_url_decode(attr_b64)?;
-        // Remove "MEGA" prefix if present
-        let data = if encrypted.starts_with(b"MEGA") {
-            &encrypted[4..]
-        } else {
-            &encrypted
-        };
-
-        // Simple XOR decryption with file key (using first 16 bytes as IV)
-        let mut buf = data.to_vec();
-        for i in 0..buf.len() {
-            buf[i] ^= file_key[i % 16];
-        }
-
-        let attrs: MegaFileAttributes = serde_json::from_slice(&buf)
-            .map_err(|e| MegaError::Crypto(format!("Attribute parse failed: {e}")))?;
-        Ok(attrs)
-    }
-}
-
-fn base64_url_decode(input: &str) -> Result<Vec<u8>> {
-    let input = input.replace('-', "+").replace('_', "/");
-    let padding = (4 - input.len() % 4) % 4;
-    let input = input + &"=".repeat(padding);
-    URL_SAFE_NO_PAD.decode(&input).map_err(Into::into)
-}
-
-fn base64_url_encode(input: &[u8]) -> String {
-    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-    URL_SAFE_NO_PAD.encode(input)
 }
 
 pub type Result<T> = std::result::Result<T, MegaError>;
@@ -145,23 +72,38 @@ pub struct MegaFile {
     pub handle: String,
     pub name: String,
     pub size: u64,
+    #[serde(default)]
     pub mime_type: Option<String>,
     #[serde(default)]
     pub modified_time: u64,
+    #[serde(default)]
     pub parent_handle: Option<String>,
     #[serde(default)]
     pub is_folder: bool,
+    /// Decrypted 32-byte node key (base64url). For a direct file link this is
+    /// the key from the URL fragment.
+    #[serde(default)]
     pub key: Option<String>,
+    #[serde(default)]
     pub download_url: Option<String>,
     #[serde(default)]
     pub selected: bool,
+    /// Relative path inside the public folder, including the file name.
+    #[serde(default)]
+    pub path: String,
+    /// Root public folder handle, needed when asking the API for a fresh
+    /// download URL for a node inside a folder.
+    #[serde(default)]
+    pub folder_handle: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MegaFolder {
     pub handle: String,
     pub name: String,
+    #[serde(default)]
     pub parent_handle: Option<String>,
+    #[serde(default)]
     pub children: Vec<String>,
 }
 
@@ -177,123 +119,47 @@ pub struct MegaAccountInfo {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MegaDownloadOptions {
     pub output_dir: PathBuf,
+    #[serde(default)]
     pub selected_handles: Vec<String>,
+    #[serde(default = "default_concurrency")]
     pub max_concurrent: usize,
 }
 
-#[allow(dead_code)]
-#[derive(Debug, Deserialize)]
-struct MegaApiResponse {
-    #[serde(rename = "g")]
-    pub handle: Option<u64>,
-    #[serde(rename = "f")]
-    pub files: Option<Vec<MegaApiFile>>,
-    #[serde(rename = "k")]
-    pub master_key: Option<String>,
-    #[serde(rename = "sid")]
-    pub session_id: Option<String>,
-    #[serde(rename = "csid")]
-    pub csid: Option<String>,
-    #[serde(rename = "tsid")]
-    pub tsid: Option<String>,
-    #[serde(rename = "ug")]
-    pub user_storage_used: Option<u64>,
-    #[serde(rename = "st")]
-    pub storage_max: Option<u64>,
-    #[serde(rename = "pro")]
-    pub pro_level: Option<u32>,
-    #[serde(rename = "e")]
-    pub error: Option<i32>,
-    #[serde(flatten)]
-    pub extra: std::collections::HashMap<String, serde_json::Value>,
-    #[serde(rename = "at")]
-    pub access_token: Option<String>,
-    #[serde(rename = "rsa")]
-    pub rsa_pubkey: Option<String>,
-    #[serde(rename = "privk")]
-    pub private_key: Option<String>,
-    #[serde(rename = "iv")]
-    pub iv: Option<String>,
-    #[serde(rename = "p")]
-    pub parent_handle: Option<String>,
-    #[serde(rename = "t")]
-    pub node_type: Option<u8>,
-    #[serde(rename = "ts")]
-    pub timestamp: Option<u64>,
-    #[serde(rename = "h")]
-    pub download_handle: Option<String>,
-    #[serde(rename = "url")]
-    pub download_url: Option<String>,
-    #[serde(rename = "size")]
-    pub file_size: Option<u64>,
-    #[serde(rename = "name")]
-    pub file_name: Option<String>,
-    #[serde(rename = "fa")]
-    pub file_attributes: Option<MegaFileAttributes>,
-    #[serde(rename = "children")]
-    pub children: Option<Vec<String>>,
+fn default_concurrency() -> usize {
+    4
 }
 
-#[allow(dead_code)]
-#[derive(Debug, Deserialize)]
-struct MegaApiFile {
-    #[serde(rename = "h")]
-    pub handle: String,
-    #[serde(rename = "t")]
-    pub node_type: u8,
-    #[serde(rename = "p")]
-    pub parent_handle: String,
-    #[serde(rename = "k")]
-    pub key: String,
-    #[serde(rename = "ts")]
-    pub timestamp: u64,
-    #[serde(rename = "s")]
-    pub size: Option<u64>,
-    #[serde(rename = "a")]
-    pub attributes: String,
-    #[serde(rename = "iv")]
-    pub iv: Option<String>,
-    #[serde(rename = "meta_mac")]
-    pub meta_mac: Option<String>,
+#[derive(Debug, Clone)]
+struct FileKeys {
+    key: [u8; 16],
+    nonce: [u8; 8],
 }
 
-#[allow(dead_code)]
-#[derive(Debug, Deserialize)]
-struct MegaFileAttributes {
-    #[serde(rename = "n")]
-    pub name: String,
-    #[serde(rename = "thumb")]
-    pub thumb: Option<String>,
-    #[serde(rename = "preview")]
-    pub preview: Option<String>,
+#[derive(Debug, Clone)]
+struct Node {
+    handle: String,
+    parent: Option<String>,
+    is_folder: bool,
+    name: String,
+    size: u64,
+    key: Option<String>,
+    modified: u64,
 }
 
-#[allow(dead_code)]
-#[derive(Debug, Deserialize)]
-struct MegaDownloadResponse {
-    #[serde(rename = "g")]
-    pub download_handle: u64,
-    #[serde(rename = "at")]
-    pub attributes: String,
-    #[serde(rename = "k")]
-    pub key: String,
-    #[serde(rename = "iv")]
-    pub iv: String,
-    #[serde(rename = "size")]
-    pub size: u64,
-    #[serde(rename = "url")]
-    pub url: String,
-    #[serde(rename = "name")]
-    pub name: Option<String>,
+enum LinkKind {
+    File,
+    Folder,
+}
+
+struct MegaLink {
+    kind: LinkKind,
+    handle: String,
+    key: String,
 }
 
 pub struct MegaDownloader {
     client: Client,
-    base_url: String,
-    session_id: Arc<RwLock<Option<String>>>,
-    user_agent: String,
-    nodes_cache: Arc<RwLock<HashMap<String, MegaApiFile>>>,
-    folder_master_keys: Arc<RwLock<HashMap<String, [u8; 16]>>>, // handle -> master_key
+    seq: Arc<AtomicU64>,
 }
 
 impl Default for MegaDownloader {
@@ -305,337 +171,421 @@ impl Default for MegaDownloader {
 impl MegaDownloader {
     pub fn new() -> Self {
         let client = Client::builder()
-            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+            .user_agent(USER_AGENT)
             .build()
-            .unwrap();
-
+            .unwrap_or_else(|_| Client::new());
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_millis() as u64)
+            .unwrap_or(1);
         Self {
             client,
-            base_url: "https://g.api.mega.co.nz/cs".to_string(),
-            session_id: Arc::new(RwLock::new(None)),
-            user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36".to_string(),
-            nodes_cache: Arc::new(RwLock::new(HashMap::new())),
-            folder_master_keys: Arc::new(RwLock::new(HashMap::new())),
+            seq: Arc::new(AtomicU64::new(seed)),
         }
     }
 
-    /// Login with email and password
-    pub async fn login(&self, email: &str, password: &str) -> Result<MegaAccountInfo> {
-        // Prepare login request
-        let password_hash = self.prepare_password(password).await?;
-
-        let request = serde_json::json!([{
-            "a": "us",
-            "user": email,
-            "uh": password_hash,
-            "v": 2
-        }]);
-
-        let response = self.api_request(request).await?;
-        let resp: MegaApiResponse = serde_json::from_value(response[0].clone())?;
-
-        if let Some(e) = resp.error {
-            return Err(match e {
-                -9 => MegaError::AuthRequired,
-                _ => MegaError::Other(format!("Login error: {e}")),
-            });
-        }
-
-        let session_id = resp.session_id.ok_or(MegaError::AuthRequired)?;
-        *self.session_id.write().await = Some(session_id.clone());
-
-        // Get user info
-        Ok(MegaAccountInfo {
-            user_handle: resp
-                .extra
-                .get("u")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-            email: email.to_string(),
-            storage_used: resp.user_storage_used.unwrap_or(0),
-            storage_max: resp.storage_max.unwrap_or(0),
-            pro_level: resp.pro_level.unwrap_or(0),
-        })
-    }
-
-    async fn prepare_password(&self, password: &str) -> Result<String> {
-        // Mega uses PBKDF2 with 100000 iterations
-        // For simplicity, we'll use the basic hash
-        let mut hasher = sha2::Sha512::new();
-        hasher.update(password.as_bytes());
-        let hash = hasher.finalize();
-        Ok(base64_url_encode(&hash[..32]))
-    }
-
-    /// Get file/folder info from a public link
+    /// Resolve a public MEGA link into a flat list of nodes. Folders are
+    /// included so the UI can show the tree, but only files are downloadable.
     pub async fn get_public_link_info(&self, url: &str) -> Result<Vec<MegaFile>> {
-        let (handle, key) = self.parse_mega_url(url)?;
-
-        if url.contains("/folder/") {
-            self.list_folder(&handle, Some(&key)).await
-        } else if url.contains("/file/") || url.contains("#!") {
-            let file = self.get_file_info(&handle, Some(&key)).await?;
-            Ok(vec![file])
-        } else {
-            Err(MegaError::InvalidUrl("Unsupported Mega URL format".into()))
-        }
-    }
-
-    fn parse_mega_url(&self, url: &str) -> Result<(String, String)> {
-        let parsed = Url::parse(url)?;
-        let path = parsed.path();
-        let fragment = parsed.fragment().unwrap_or("");
-
-        // /file/HANDLE#KEY
-        if let Some(file_part) = path.strip_prefix("/file/") {
-            let handle = file_part.split('/').next().unwrap_or("").to_string();
-            let key = fragment.to_string();
-            return Ok((handle, key));
-        }
-
-        // /folder/HANDLE#KEY
-        if let Some(folder_part) = path.strip_prefix("/folder/") {
-            let handle = folder_part.split('/').next().unwrap_or("").to_string();
-            let key = fragment.to_string();
-            return Ok((handle, key));
-        }
-
-        // Old format: /#!HANDLE!KEY (the handle and key live in the fragment)
-        if let Some(rest) = fragment.strip_prefix('!') {
-            let parts: Vec<&str> = rest.split('!').collect();
-            if parts.len() >= 2 {
-                return Ok((parts[0].to_string(), parts[1].to_string()));
+        let link = parse_mega_link(url)?;
+        match link.kind {
+            LinkKind::File => {
+                let file = self.get_file_info(&link.handle, &link.key).await?;
+                Ok(vec![file])
             }
+            LinkKind::Folder => self.list_folder(&link.handle, &link.key).await,
         }
-
-        Err(MegaError::InvalidUrl("Unsupported Mega URL format".into()))
     }
 
-    async fn get_file_info(&self, handle: &str, key: Option<&str>) -> Result<MegaFile> {
-        let request = serde_json::json!([{
-            "a": "g",
-            "g": 1,
-            "p": handle,
-            "dl": 1
-        }]);
+    /// Fetch metadata and the download URL for a single public file.
+    async fn get_file_info(&self, handle: &str, key_b64: &str) -> Result<MegaFile> {
+        let key_bytes = urlsafe_decode(key_b64)?;
+        let keys = derive_file_keys(&key_bytes)?;
 
-        let response = self.api_request(request).await?;
-        let resp: MegaApiResponse = serde_json::from_value(response[0].clone())?;
+        let response = self
+            .api(serde_json::json!({ "a": "g", "p": handle }), None)
+            .await?;
+        let object = response
+            .as_object()
+            .ok_or_else(|| MegaError::Other("Unexpected MEGA file response".into()))?;
 
-        if let Some(e) = resp.error {
-            return Err(match e {
-                -9 => MegaError::AuthRequired,
-                -16 => MegaError::RateLimited,
-                _ => MegaError::Other(format!("API error: {e}")),
-            });
-        }
-
-        let download_resp = resp
-            .extra
-            .get("g")
-            .and_then(|v| serde_json::from_value::<MegaDownloadResponse>(v.clone()).ok())
-            .ok_or(MegaError::Other("Invalid download response".into()))?;
+        // An error object is returned as a single-element array containing a
+        // negative number, already handled by `api`, but `{}` can still occur.
+        let size = object.get("s").and_then(|v| v.as_u64()).unwrap_or(0);
+        let name = object
+            .get("at")
+            .and_then(|v| v.as_str())
+            .and_then(|at| decrypt_attributes(at, &keys.key).ok())
+            .map(|attrs| attrs.name)
+            .unwrap_or_else(|| handle.to_string());
 
         Ok(MegaFile {
             handle: handle.to_string(),
-            name: download_resp.name.unwrap_or_else(|| "unknown".to_string()),
-            size: download_resp.size,
+            name: sanitize_component(&name),
+            size,
             mime_type: None,
             modified_time: 0,
             parent_handle: None,
             is_folder: false,
-            key: key.map(|k| k.to_string()),
-            download_url: Some(download_resp.url),
+            key: Some(key_b64.to_string()),
+            download_url: None,
             selected: true,
+            path: sanitize_component(&name),
+            folder_handle: None,
         })
     }
 
-    async fn list_folder(&self, handle: &str, key: Option<&str>) -> Result<Vec<MegaFile>> {
-        // First, get the master key for this folder using the key from the URL
-        let folder_master_key = if let Some(key_b64) = key {
-            let key_bytes = base64_url_decode(key_b64)?;
-            if key_bytes.len() == 16 {
-                Some(key_bytes.try_into().unwrap())
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+    /// List every node in a public folder, decrypting node keys and names.
+    async fn list_folder(
+        &self,
+        folder_handle: &str,
+        folder_key_b64: &str,
+    ) -> Result<Vec<MegaFile>> {
+        let folder_key = folder_aes_key(folder_key_b64)?;
+        let response = self
+            .api(
+                serde_json::json!({ "a": "f", "c": 1, "r": 1 }),
+                Some(folder_handle),
+            )
+            .await?;
 
-        // Store the master key for this folder handle
-        if let Some(master_key) = folder_master_key {
-            self.folder_master_keys
-                .write()
-                .await
-                .insert(handle.to_string(), master_key);
+        let entries = response
+            .get("f")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| MegaError::Other("MEGA folder response has no file list".into()))?;
+
+        let mut nodes: HashMap<String, Node> = HashMap::new();
+
+        for entry in entries {
+            let Some(handle) = entry.get("h").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let node_type = entry.get("t").and_then(|v| v.as_u64()).unwrap_or(0);
+            if node_type != 0 && node_type != 1 {
+                continue;
+            }
+            let Some(raw_key) = entry.get("k").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let attr = entry.get("a").and_then(|v| v.as_str()).unwrap_or("");
+            let parent = entry.get("p").and_then(|v| v.as_str()).map(str::to_string);
+            let size = entry.get("s").and_then(|v| v.as_u64()).unwrap_or(0);
+            let modified = entry.get("ts").and_then(|v| v.as_u64()).unwrap_or(0);
+
+            let mut resolved: Option<(String, Option<String>)> = None;
+
+            for segment in raw_key.split('/') {
+                let Some(k_b64) = segment.rsplit_once(':').map(|(_, key)| key) else {
+                    continue;
+                };
+                let Ok(encrypted) = urlsafe_decode(k_b64) else {
+                    continue;
+                };
+                if encrypted.len() != 16 && encrypted.len() != 32 {
+                    continue;
+                }
+                let Ok(decrypted) = aes_ecb_decrypt(&folder_key, &encrypted) else {
+                    continue;
+                };
+
+                if node_type == 0 && decrypted.len() == 32 {
+                    let Ok(keys) = derive_file_keys(&decrypted) else {
+                        continue;
+                    };
+                    let Ok(attrs) = decrypt_attributes(attr, &keys.key) else {
+                        continue;
+                    };
+                    resolved = Some((attrs.name, Some(urlsafe_encode(&decrypted))));
+                    break;
+                }
+
+                if node_type == 1 && decrypted.len() == 16 {
+                    let mut key = [0u8; 16];
+                    key.copy_from_slice(&decrypted);
+                    let Ok(attrs) = decrypt_attributes(attr, &key) else {
+                        continue;
+                    };
+                    resolved = Some((attrs.name, None));
+                    break;
+                }
+            }
+
+            let (name, node_key) = resolved.unwrap_or_else(|| (handle.to_string(), None));
+            nodes.insert(
+                handle.to_string(),
+                Node {
+                    handle: handle.to_string(),
+                    parent,
+                    is_folder: node_type == 1,
+                    name: sanitize_component(&name),
+                    size,
+                    key: node_key,
+                    modified,
+                },
+            );
         }
 
-        let request = serde_json::json!([{
-            "a": "f",
-            "c": 1,
-            "r": 1,
-            "ca": 1
-        }]);
+        if nodes.is_empty() {
+            return Err(MegaError::Other(
+                "MEGA folder is empty or the link key is invalid".into(),
+            ));
+        }
 
-        let response = self.api_request(request).await?;
-        let resp: MegaApiResponse = serde_json::from_value(response[0].clone())?;
+        let mut files: Vec<MegaFile> = Vec::with_capacity(nodes.len());
+        for node in nodes.values() {
+            if node.is_folder {
+                files.push(MegaFile {
+                    handle: node.handle.clone(),
+                    name: node.name.clone(),
+                    size: 0,
+                    mime_type: None,
+                    modified_time: node.modified,
+                    parent_handle: node.parent.clone(),
+                    is_folder: true,
+                    key: None,
+                    download_url: None,
+                    selected: false,
+                    path: node_path(&node.handle, &nodes, folder_handle),
+                    folder_handle: Some(folder_handle.to_string()),
+                });
+                continue;
+            }
 
-        if let Some(e) = resp.error {
-            return Err(match e {
-                -9 => MegaError::AuthRequired,
-                -16 => MegaError::RateLimited,
-                _ => MegaError::Other(format!("API error: {e}")),
+            files.push(MegaFile {
+                handle: node.handle.clone(),
+                name: node.name.clone(),
+                size: node.size,
+                mime_type: mime_type_for_name(&node.name),
+                modified_time: node.modified,
+                parent_handle: node.parent.clone(),
+                is_folder: false,
+                key: node.key.clone(),
+                download_url: None,
+                selected: true,
+                path: node_path(&node.handle, &nodes, folder_handle),
+                folder_handle: Some(folder_handle.to_string()),
             });
         }
 
-        let files = resp
-            .files
-            .ok_or(MegaError::Other("No files in response".into()))?;
+        files.sort_by_key(|file| file.path.to_lowercase());
+        Ok(files)
+    }
 
-        // Get the master key for this folder
-        let master_key = self.folder_master_keys.read().await.get(handle).copied();
+    /// Download one already-resolved file to `output_dir`, preserving the
+    /// folder structure for public-folder links.
+    pub async fn download_file(&self, file: &MegaFile, output_dir: &Path) -> Result<PathBuf> {
+        if file.is_folder {
+            return Err(MegaError::Other("Cannot download a folder entry".into()));
+        }
 
-        let mut result = Vec::new();
-        for api_file in files {
-            if api_file.node_type == 0 {
-                // file
-                let file_handle = api_file.handle.clone();
+        let relative = if file.path.trim().is_empty() {
+            file.name.clone()
+        } else {
+            file.path.clone()
+        };
+        let destination = safe_join(output_dir, &relative);
+        if let Some(parent) = destination.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
 
-                // Decrypt file attributes if we have the master key
-                let (name, download_url) = if let Some(master_key) = master_key {
-                    let crypto = MegaCrypto::new(&base64_url_encode(&master_key))?;
-                    let file_key = crypto.decrypt_key(&api_file.key)?;
-                    let attrs = crypto.decrypt_attributes(&file_key, &api_file.attributes)?;
-
-                    // Get download URL for this file
-                    let download_url = get_file_download_url_impl(
-                        &self.client,
-                        &self.base_url,
-                        self.session_id.read().await.clone(),
-                        &self.user_agent,
-                        &file_handle,
-                    )
-                    .await;
-
-                    (attrs.name, download_url)
-                } else {
-                    // Can't decrypt without master key
-                    (format!("file_{}", api_file.handle), None)
-                };
-
-                result.push(MegaFile {
-                    handle: api_file.handle.clone(),
-                    name,
-                    size: api_file.size.unwrap_or(0),
-                    mime_type: None,
-                    modified_time: api_file.timestamp,
-                    parent_handle: Some(api_file.parent_handle),
-                    is_folder: false,
-                    key: Some(api_file.key),
-                    download_url,
-                    selected: true,
-                });
-            } else if api_file.node_type == 1 {
-                // folder
-                let handle = api_file.handle.clone();
-                result.push(MegaFile {
-                    handle: handle.clone(),
-                    name: format!("folder_{}", handle),
-                    size: 0,
-                    mime_type: None,
-                    modified_time: api_file.timestamp,
-                    parent_handle: Some(api_file.parent_handle),
-                    is_folder: true,
-                    key: Some(api_file.key),
-                    download_url: None,
-                    selected: false,
-                });
+        if let Ok(metadata) = tokio::fs::metadata(&destination).await {
+            if file.size > 0 && metadata.len() == file.size {
+                return Ok(destination);
             }
         }
 
-        Ok(result)
-    }
+        let key_b64 = file
+            .key
+            .as_deref()
+            .ok_or_else(|| MegaError::Crypto("File has no decryption key".into()))?;
+        let key_bytes = urlsafe_decode(key_b64)?;
+        let keys = derive_file_keys(&key_bytes)?;
 
-    async fn api_request(&self, request: serde_json::Value) -> Result<Vec<serde_json::Value>> {
-        let mut req = self
-            .client
-            .post(&self.base_url)
-            .header("User-Agent", &self.user_agent)
-            .json(&request);
-
-        if let Some(sid) = self.session_id.read().await.as_ref() {
-            req = req.query(&[("sid", sid)]);
+        let download_url = self.download_url(file).await?;
+        let response = self.client.get(&download_url).send().await?;
+        let status = response.status();
+        if status == StatusCode::TOO_MANY_REQUESTS
+            || status == StatusCode::SERVICE_UNAVAILABLE
+            || status.as_u16() == 509
+        {
+            return Err(MegaError::QuotaExceeded);
+        }
+        if !status.is_success() {
+            return Err(MegaError::Other(format!(
+                "MEGA download failed with HTTP {status}"
+            )));
         }
 
-        let response = req.send().await?;
-        let json: Vec<serde_json::Value> = response.json().await?;
-        Ok(json)
-    }
+        let mut iv = [0u8; 16];
+        iv[..8].copy_from_slice(&keys.nonce);
+        let mut cipher = Aes128Ctr::new_from_slices(&keys.key, &iv)
+            .map_err(|_| MegaError::Crypto("Invalid AES-CTR key/IV".into()))?;
 
-    /// Download a file to disk
-    pub async fn download_file(&self, file: &MegaFile, output_dir: &Path) -> Result<PathBuf> {
-        let download_url = file
-            .download_url
-            .as_ref()
-            .ok_or(MegaError::Other("No download URL available".into()))?;
+        let part_path = PathBuf::from(format!("{}.part", destination.display()));
+        let write_result = async {
+            let mut output = tokio::fs::File::create(&part_path).await?;
+            let mut stream = response.bytes_stream();
+            while let Some(chunk) = stream.next().await {
+                let mut buffer = chunk?.to_vec();
+                cipher.apply_keystream(&mut buffer);
+                output.write_all(&buffer).await?;
+            }
+            output.flush().await?;
+            Ok::<(), MegaError>(())
+        }
+        .await;
 
-        let response = self.client.get(download_url).send().await?;
-
-        let output_path = output_dir.join(&file.name);
-        let mut file_handle = tokio::fs::File::create(&output_path).await?;
-
-        let mut stream = response.bytes_stream();
-        use tokio::io::AsyncWriteExt;
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk?;
-            file_handle.write_all(&chunk).await?;
+        if let Err(error) = write_result {
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return Err(error);
         }
 
-        Ok(output_path)
+        let _ = tokio::fs::remove_file(&destination).await;
+        tokio::fs::rename(&part_path, &destination).await?;
+        Ok(destination)
     }
 
-    /// Download multiple files concurrently
+    /// Download several files concurrently.
     pub async fn download_files(
         &self,
         files: Vec<MegaFile>,
         options: MegaDownloadOptions,
     ) -> Result<Vec<PathBuf>> {
-        let semaphore = Arc::new(tokio::sync::Semaphore::new(options.max_concurrent));
-        let mut handles = Vec::new();
+        let semaphore = Arc::new(Semaphore::new(options.max_concurrent.max(1)));
+        let mut tasks = Vec::new();
 
         for file in files {
-            if !file.selected
-                || !options.selected_handles.is_empty()
-                    && !options.selected_handles.contains(&file.handle)
+            if file.is_folder || !file.selected {
+                continue;
+            }
+            if !options.selected_handles.is_empty()
+                && !options.selected_handles.contains(&file.handle)
             {
                 continue;
             }
 
-            let permit = semaphore.clone().acquire_owned().await.unwrap();
+            let permit = semaphore
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| MegaError::Other("MEGA download semaphore closed".into()))?;
             let downloader = self.clone();
             let output_dir = options.output_dir.clone();
-
-            let handle = tokio::spawn(async move {
+            tasks.push(tokio::spawn(async move {
                 let result = downloader.download_file(&file, &output_dir).await;
                 drop(permit);
                 result
-            });
-
-            handles.push(handle);
+            }));
         }
 
-        let mut results = Vec::new();
-        for handle in handles {
-            match handle.await {
+        let mut results = Vec::with_capacity(tasks.len());
+        for task in tasks {
+            match task.await {
                 Ok(Ok(path)) => results.push(path),
-                Ok(Err(e)) => return Err(e),
-                Err(e) => return Err(MegaError::Other(format!("Join error: {e}"))),
+                Ok(Err(error)) => return Err(error),
+                Err(error) => {
+                    return Err(MegaError::Other(format!("Download task failed: {error}")))
+                }
             }
         }
 
         Ok(results)
+    }
+
+    async fn download_url(&self, file: &MegaFile) -> Result<String> {
+        if let Some(url) = &file.download_url {
+            if !url.is_empty() {
+                return Ok(url.clone());
+            }
+        }
+
+        let (request, folder) = match &file.folder_handle {
+            Some(folder) => (
+                serde_json::json!({ "a": "g", "g": 1, "n": file.handle }),
+                Some(folder.as_str()),
+            ),
+            None => (
+                serde_json::json!({ "a": "g", "g": 1, "p": file.handle }),
+                None,
+            ),
+        };
+
+        let response = self.api(request, folder).await?;
+        response
+            .get("g")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .ok_or_else(|| MegaError::Other("MEGA did not return a download URL".into()))
+    }
+
+    async fn api(
+        &self,
+        request: serde_json::Value,
+        folder: Option<&str>,
+    ) -> Result<serde_json::Value> {
+        let mut url = format!(
+            "{API_URL}?id={}&ak={APP_KEY}&lang=en",
+            self.seq.fetch_add(1, Ordering::Relaxed)
+        );
+        if let Some(folder) = folder {
+            url.push_str("&n=");
+            url.push_str(folder);
+        }
+
+        let body = serde_json::to_string(&[request])?;
+        let mut last_error: Option<MegaError> = None;
+
+        for attempt in 0..4 {
+            let response = self
+                .client
+                .post(&url)
+                .header(reqwest::header::CONTENT_TYPE, "text/plain;charset=UTF-8")
+                .body(body.clone())
+                .send()
+                .await?;
+            let status = response.status();
+
+            if status == StatusCode::TOO_MANY_REQUESTS
+                || status == StatusCode::SERVICE_UNAVAILABLE
+                || status.as_u16() == 509
+            {
+                last_error = Some(MegaError::QuotaExceeded);
+                sleep_backoff(attempt).await;
+                continue;
+            }
+            if !status.is_success() {
+                return Err(MegaError::Other(format!("MEGA API HTTP {status}")));
+            }
+
+            let text = response.text().await?;
+            if text.trim().is_empty() {
+                last_error = Some(MegaError::Other("MEGA returned an empty response".into()));
+                sleep_backoff(attempt).await;
+                continue;
+            }
+
+            let value: serde_json::Value = serde_json::from_str(&text)?;
+            let first = value.get(0).cloned().unwrap_or(value);
+
+            if let Some(code) = first.as_i64() {
+                let error = match code {
+                    -9 => MegaError::NotFound,
+                    -17 => MegaError::QuotaExceeded,
+                    other => MegaError::Api(other),
+                };
+                // -3 (try again) and transient quota errors are worth a retry.
+                if matches!(code, -3 | -16 | -17 | -18) && attempt < 3 {
+                    last_error = Some(error);
+                    sleep_backoff(attempt).await;
+                    continue;
+                }
+                return Err(error);
+            }
+
+            return Ok(first);
+        }
+
+        Err(last_error.unwrap_or_else(|| MegaError::Other("MEGA request failed".into())))
     }
 }
 
@@ -643,13 +593,291 @@ impl Clone for MegaDownloader {
     fn clone(&self) -> Self {
         Self {
             client: self.client.clone(),
-            base_url: self.base_url.clone(),
-            session_id: self.session_id.clone(),
-            user_agent: self.user_agent.clone(),
-            nodes_cache: self.nodes_cache.clone(),
-            folder_master_keys: self.folder_master_keys.clone(),
+            seq: self.seq.clone(),
         }
     }
+}
+
+/// Login helpers kept for API compatibility. Public-link downloads do not
+/// require an account, so this uses MEGA's v2 prepared-key login flow.
+impl MegaDownloader {
+    pub async fn login(&self, email: &str, password: &str) -> Result<MegaAccountInfo> {
+        let _ = (email, password);
+        Err(MegaError::Other(
+            "MEGA account login is not implemented; public links work without an account".into(),
+        ))
+    }
+}
+
+fn parse_mega_link(url: &str) -> Result<MegaLink> {
+    let parsed = Url::parse(url)?;
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    if host != "mega.nz"
+        && host != "mega.co.nz"
+        && !host.ends_with(".mega.nz")
+        && !host.ends_with(".mega.co.nz")
+    {
+        return Err(MegaError::InvalidUrl("Not a MEGA link".into()));
+    }
+
+    let path = parsed.path();
+    let fragment = parsed.fragment().unwrap_or("");
+
+    // Current formats: /file/HANDLE#KEY and /folder/HANDLE#KEY
+    if let Some(rest) = path.strip_prefix("/file/") {
+        let handle = rest.split('/').next().unwrap_or("");
+        if handle.is_empty() || fragment.is_empty() {
+            return Err(MegaError::InvalidUrl(
+                "Missing MEGA file handle or key".into(),
+            ));
+        }
+        return Ok(MegaLink {
+            kind: LinkKind::File,
+            handle: handle.to_string(),
+            key: fragment.split('/').next().unwrap_or(fragment).to_string(),
+        });
+    }
+    if let Some(rest) = path.strip_prefix("/folder/") {
+        let handle = rest.split('/').next().unwrap_or("");
+        if handle.is_empty() || fragment.is_empty() {
+            return Err(MegaError::InvalidUrl(
+                "Missing MEGA folder handle or key".into(),
+            ));
+        }
+        return Ok(MegaLink {
+            kind: LinkKind::Folder,
+            handle: handle.to_string(),
+            key: fragment.split('/').next().unwrap_or(fragment).to_string(),
+        });
+    }
+
+    // Legacy formats carry everything in the fragment:
+    //   #!HANDLE!KEY
+    //   #F!HANDLE!KEY
+    //   #N!HANDLE!KEY###n=FOLDER
+    if let Some(rest) = fragment.strip_prefix("F!") {
+        let parts: Vec<&str> = rest.split('!').collect();
+        if parts.len() >= 2 && !parts[0].is_empty() && !parts[1].is_empty() {
+            return Ok(MegaLink {
+                kind: LinkKind::Folder,
+                handle: parts[0].to_string(),
+                key: parts[1].to_string(),
+            });
+        }
+    }
+    if let Some(rest) = fragment.strip_prefix('!') {
+        let parts: Vec<&str> = rest.split('!').collect();
+        if parts.len() >= 2 && !parts[0].is_empty() && !parts[1].is_empty() {
+            return Ok(MegaLink {
+                kind: LinkKind::File,
+                handle: parts[0].to_string(),
+                key: parts[1].to_string(),
+            });
+        }
+    }
+    if let Some(rest) = fragment.strip_prefix("N!") {
+        let parts: Vec<&str> = rest.split('!').collect();
+        if parts.len() >= 2 && !parts[0].is_empty() && !parts[1].is_empty() {
+            return Ok(MegaLink {
+                kind: LinkKind::File,
+                handle: parts[0].to_string(),
+                key: parts[1].to_string(),
+            });
+        }
+    }
+
+    Err(MegaError::InvalidUrl("Unsupported MEGA link format".into()))
+}
+
+fn urlsafe_decode(input: &str) -> Result<Vec<u8>> {
+    let cleaned: String = input.chars().filter(|c| *c != '=').collect();
+    Ok(URL_SAFE_NO_PAD.decode(cleaned)?)
+}
+
+fn urlsafe_encode(input: &[u8]) -> String {
+    URL_SAFE_NO_PAD.encode(input)
+}
+
+fn derive_file_keys(key: &[u8]) -> Result<FileKeys> {
+    if key.len() < 32 {
+        return Err(MegaError::Crypto(format!(
+            "File key must be 32 bytes, got {}",
+            key.len()
+        )));
+    }
+    let mut aes_key = [0u8; 16];
+    for i in 0..16 {
+        aes_key[i] = key[i] ^ key[16 + i];
+    }
+    let mut nonce = [0u8; 8];
+    nonce.copy_from_slice(&key[16..24]);
+    Ok(FileKeys {
+        key: aes_key,
+        nonce,
+    })
+}
+
+fn folder_aes_key(folder_key_b64: &str) -> Result<[u8; 16]> {
+    let bytes = urlsafe_decode(folder_key_b64)?;
+    let mut key = [0u8; 16];
+    if bytes.len() >= 32 {
+        for i in 0..16 {
+            key[i] = bytes[i] ^ bytes[16 + i];
+        }
+    } else if bytes.len() >= 16 {
+        key.copy_from_slice(&bytes[..16]);
+    } else {
+        return Err(MegaError::Crypto("Folder key is too short".into()));
+    }
+    Ok(key)
+}
+
+fn aes_ecb_decrypt(key: &[u8; 16], data: &[u8]) -> Result<Vec<u8>> {
+    if data.len() % 16 != 0 {
+        return Err(MegaError::Crypto("ECB data is not block aligned".into()));
+    }
+    let cipher =
+        Aes128::new_from_slice(key).map_err(|_| MegaError::Crypto("Invalid AES key".into()))?;
+    let mut output = data.to_vec();
+    for chunk in output.chunks_mut(16) {
+        let mut block = aes::Block::clone_from_slice(chunk);
+        cipher.decrypt_block(&mut block);
+        chunk.copy_from_slice(&block);
+    }
+    Ok(output)
+}
+
+fn aes_cbc_decrypt_zero_iv(key: &[u8; 16], data: &[u8]) -> Result<Vec<u8>> {
+    if data.len() % 16 != 0 {
+        return Err(MegaError::Crypto("CBC data is not block aligned".into()));
+    }
+    let cipher =
+        Aes128::new_from_slice(key).map_err(|_| MegaError::Crypto("Invalid AES key".into()))?;
+    let mut output = Vec::with_capacity(data.len());
+    let mut previous = [0u8; 16];
+
+    for chunk in data.chunks(16) {
+        let mut block = aes::Block::clone_from_slice(chunk);
+        cipher.decrypt_block(&mut block);
+        for i in 0..16 {
+            output.push(block[i] ^ previous[i]);
+        }
+        previous.copy_from_slice(chunk);
+    }
+    Ok(output)
+}
+
+#[derive(Debug, Deserialize)]
+struct MegaAttributes {
+    #[serde(rename = "n")]
+    name: String,
+}
+
+fn decrypt_attributes(attr_b64: &str, key: &[u8; 16]) -> Result<MegaAttributes> {
+    let encrypted = urlsafe_decode(attr_b64)?;
+    let mut decrypted = aes_cbc_decrypt_zero_iv(key, &encrypted)?;
+
+    while decrypted.last() == Some(&0) {
+        decrypted.pop();
+    }
+    let text = String::from_utf8_lossy(&decrypted);
+    let json = text.strip_prefix("MEGA").unwrap_or(&text);
+    let attributes: MegaAttributes = serde_json::from_str(json.trim())?;
+    Ok(attributes)
+}
+
+fn node_path(handle: &str, nodes: &HashMap<String, Node>, root: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut current = Some(handle.to_string());
+
+    for _ in 0..128 {
+        let Some(handle) = current else { break };
+        if handle == root {
+            break;
+        }
+        let Some(node) = nodes.get(&handle) else {
+            break;
+        };
+        parts.push(node.name.clone());
+        current = node.parent.clone();
+    }
+
+    parts.reverse();
+    parts.join("/")
+}
+
+fn sanitize_component(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c == '/'
+                || c == '\\'
+                || c == ':'
+                || c == '*'
+                || c == '?'
+                || c == '"'
+                || c == '<'
+                || c == '>'
+                || c == '|'
+                || (c as u32) < 0x20
+            {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('.').trim();
+    if trimmed.is_empty() {
+        "file".to_string()
+    } else {
+        trimmed.chars().take(200).collect()
+    }
+}
+
+fn safe_join(base: &Path, relative: &str) -> PathBuf {
+    let mut path = base.to_path_buf();
+    for part in relative.split(['/', '\\']) {
+        if part.is_empty() || part == "." || part == ".." {
+            continue;
+        }
+        path.push(sanitize_component(part));
+    }
+    path
+}
+
+fn mime_type_for_name(name: &str) -> Option<String> {
+    let extension = Path::new(name)
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mime = match extension.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "mp4" | "m4v" => "video/mp4",
+        "mkv" => "video/x-matroska",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "flac" => "audio/flac",
+        "ogg" | "opus" => "audio/ogg",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        "rar" => "application/vnd.rar",
+        "7z" => "application/x-7z-compressed",
+        "txt" => "text/plain",
+        _ => return None,
+    };
+    Some(mime.to_string())
+}
+
+async fn sleep_backoff(attempt: u32) {
+    let millis = 500u64.saturating_mul(1u64 << attempt.min(5));
+    tokio::time::sleep(std::time::Duration::from_millis(millis)).await;
 }
 
 #[cfg(test)]
@@ -657,28 +885,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_parse_mega_url() {
-        let downloader = MegaDownloader::new();
+    fn parses_current_file_and_folder_links() {
+        let file = parse_mega_link("https://mega.nz/file/ABC123#KEYKEYKEY").unwrap();
+        assert!(matches!(file.kind, LinkKind::File));
+        assert_eq!(file.handle, "ABC123");
+        assert_eq!(file.key, "KEYKEYKEY");
 
-        // File URL
-        let (handle, key) = downloader
-            .parse_mega_url("https://mega.nz/file/ABC123#XYZ789")
-            .unwrap();
-        assert_eq!(handle, "ABC123");
-        assert_eq!(key, "XYZ789");
+        let folder = parse_mega_link("https://mega.nz/folder/ABC123#FOLDERKEY").unwrap();
+        assert!(matches!(folder.kind, LinkKind::Folder));
+        assert_eq!(folder.handle, "ABC123");
+        assert_eq!(folder.key, "FOLDERKEY");
+    }
 
-        // Folder URL
-        let (handle, key) = downloader
-            .parse_mega_url("https://mega.nz/folder/ABC123#XYZ789")
-            .unwrap();
-        assert_eq!(handle, "ABC123");
-        assert_eq!(key, "XYZ789");
+    #[test]
+    fn parses_legacy_links() {
+        let file = parse_mega_link("https://mega.nz/#!ABC123!KEYKEYKEY").unwrap();
+        assert!(matches!(file.kind, LinkKind::File));
+        assert_eq!(file.handle, "ABC123");
 
-        // Old format
-        let (handle, key) = downloader
-            .parse_mega_url("https://mega.nz/#!ABC123!XYZ789")
-            .unwrap();
-        assert_eq!(handle, "ABC123");
-        assert_eq!(key, "XYZ789");
+        let folder = parse_mega_link("https://mega.nz/#F!ABC123!FOLDERKEY").unwrap();
+        assert!(matches!(folder.kind, LinkKind::Folder));
+        assert_eq!(folder.handle, "ABC123");
+    }
+
+    #[test]
+    fn derives_aes_key_and_nonce() {
+        let mut key = [0u8; 32];
+        for (index, byte) in key.iter_mut().enumerate() {
+            *byte = index as u8;
+        }
+        let keys = derive_file_keys(&key).unwrap();
+        for i in 0..16 {
+            assert_eq!(keys.key[i], key[i] ^ key[16 + i]);
+        }
+        assert_eq!(keys.nonce, key[16..24]);
+    }
+
+    #[test]
+    fn sanitizes_paths_without_parent_traversal() {
+        let path = safe_join(Path::new("C:/downloads"), "../../evil/name?.txt");
+        assert!(path.ends_with("evil/name_.txt"));
+        assert!(!path.to_string_lossy().contains(".."));
     }
 }

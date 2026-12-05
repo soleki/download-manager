@@ -2,11 +2,11 @@ const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 
 const els = {
+  title: document.getElementById("picker-title"),
   fileList: document.getElementById("file-list"),
   selectionInfo: document.getElementById("selection-info"),
   selectAll: document.getElementById("select-all"),
   deselectAll: document.getElementById("deselect-all"),
-  showFolders: document.getElementById("show-folders"),
   folder: document.getElementById("folder"),
   browse: document.getElementById("browse"),
   start: document.getElementById("start"),
@@ -19,7 +19,7 @@ const els = {
 let currentFiles = [];
 let currentFolders = [];
 let currentUrl = "";
-let showFoldersMode = false;
+let loadingUrl = "";
 let busy = false;
 
 function errorText(err) {
@@ -100,7 +100,8 @@ function renderFileItem(file, index) {
   if (file.is_folder) {
     meta.textContent = `Folder · ${file.children?.length || 0} items`;
   } else {
-    meta.textContent = `${formatBytes(file.size)} · ${file.mime_type || "File"}`;
+    const remotePath = file.path && file.path !== file.name ? ` · ${file.path}` : "";
+    meta.textContent = `${formatBytes(file.size)} · ${file.mime_type || "File"}${remotePath}`;
   }
 
   info.append(name, meta);
@@ -173,21 +174,27 @@ async function startDownload() {
   els.start.disabled = true;
   els.cancel.disabled = true;
   showError("");
+  els.sourceInfo.textContent = "Downloading selected files…";
 
+  let success = false;
   try {
     const result = await invoke("download_mega_files", {
       files: selectedFiles.map(f => ({ ...f, selected: true })),
       destDir: folder,
       url: currentUrl,
     });
-    console.log("Downloaded:", result);
-    clear();
+    const count = Array.isArray(result) ? result.length : 0;
+    els.sourceInfo.textContent = count
+      ? `Downloaded ${count} file${count === 1 ? "" : "s"} to ${folder}`
+      : "Download finished";
+    els.title.textContent = "Download Complete";
+    success = true;
   } catch (err) {
     showError(errorText(err));
   } finally {
     busy = false;
-    els.start.disabled = false;
     els.cancel.disabled = false;
+    els.start.disabled = success ? true : !currentFiles.some(f => f.selected && !f.is_folder);
   }
 }
 
@@ -204,8 +211,13 @@ async function cancel() {
 }
 
 async function loadMegaContent(url) {
+  if (loadingUrl === url) return;
+  loadingUrl = url;
   currentUrl = url;
-  showError("Loading Mega content...");
+  els.title.textContent = "Loading Mega link…";
+  els.sourceInfo.textContent = url;
+  els.counter.hidden = true;
+  showError("");
   els.start.disabled = true;
   els.cancel.disabled = true;
 
@@ -220,14 +232,18 @@ async function loadMegaContent(url) {
     renderFiles();
     updateSelectionInfo();
     els.counter.hidden = false;
-    els.counter.textContent = `${currentFiles.length} item${currentFiles.length !== 1 ? "s" : ""} found`;
+    els.counter.textContent = `${currentFiles.length} file${currentFiles.length !== 1 ? "s" : ""} found`;
+    els.title.textContent = currentFiles.length ? "Mega Files Found" : "No Files Found";
     els.sourceInfo.textContent = `Mega: ${url}`;
-    showError("");
     els.start.disabled = currentFiles.filter(f => f.selected).length === 0;
     els.cancel.disabled = false;
   } catch (err) {
-    showError(errorText(err));
+    const message = errorText(err);
     clear();
+    els.title.textContent = "Mega Files";
+    showError(message);
+  } finally {
+    if (loadingUrl === url) loadingUrl = "";
   }
 }
 
@@ -241,12 +257,6 @@ els.deselectAll.addEventListener("click", () => {
   currentFiles.forEach(f => f.selected = false);
   renderFiles();
   updateSelectionInfo();
-});
-els.showFolders.addEventListener("click", () => {
-  showFoldersMode = !showFoldersMode;
-  els.showFolders.textContent = showFoldersMode ? "Hide Folders" : "Show Folders";
-  // Re-render with folders included/excluded
-  renderFiles();
 });
 els.start.addEventListener("click", startDownload);
 els.cancel.addEventListener("click", cancel);
@@ -274,6 +284,18 @@ document.addEventListener("keydown", (e) => {
         loadMegaContent(url);
       }
     });
+  } catch (err) {
+    showError(errorText(err));
+  }
+
+  // A freshly created window may have missed the open event; fetch the
+  // request that was stored when the picker was opened.
+  try {
+    const pending = await invoke("get_pending_mega_picker");
+    if (pending?.url) {
+      if (pending.downloadDir) els.folder.value = pending.downloadDir;
+      loadMegaContent(pending.url);
+    }
   } catch (err) {
     showError(errorText(err));
   }
