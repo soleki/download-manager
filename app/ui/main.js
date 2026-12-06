@@ -115,6 +115,7 @@ const ICONS = {
   ),
   pause: svg('<path d="M9 5v14"/><path d="M15 5v14"/>'),
   play: svg('<path d="m8 5 11 7-11 7V5Z"/>'),
+  chevron: svg('<path d="m6 9 6 6 6-6"/>'),
   folder: svg(
     '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/>',
   ),
@@ -279,19 +280,60 @@ function createRow(job) {
   error.className = "meta-error";
   meta.append(size, status, timeLeft, speed, error);
 
-  main.append(head, url, progress, meta);
+  // Multi-file jobs (Telegram albums, MEGA folders, torrents) can expand to
+  // list every file with its own open/reveal buttons.
+  const files = document.createElement("div");
+  files.className = "job-files";
+  files.hidden = true;
+
+  main.append(head, url, progress, meta, files);
 
   const actions = document.createElement("div");
   actions.className = "job-actions";
+  const filesToggle = makeAction("files", "Show files", ICONS.chevron);
   const pause = makeAction("pause", "Pause", ICONS.pause);
   const resume = makeAction("resume", "Resume", ICONS.play);
   const folder = makeAction("folder", "Show in folder", ICONS.folder);
   const remove = makeAction("remove", "Remove from list", ICONS.trash);
-  actions.append(pause, resume, folder, remove);
+  actions.append(filesToggle, pause, resume, folder, remove);
 
   root.append(icon, main, actions);
 
-  return { root, icon, name, badge, url, fill, size, status, timeLeft, speed, error, pause, resume, folder };
+  return {
+    root, icon, name, badge, url, fill, size, status, timeLeft, speed, error,
+    files, filesToggle, pause, resume, folder,
+  };
+}
+
+function renderJobFiles(row, files) {
+  const signature = files.map((file) => `${file.path}:${file.size}`).join("|");
+  if (row.filesSignature === signature) return;
+  row.filesSignature = signature;
+  row.files.replaceChildren();
+  for (const file of files) {
+    const item = document.createElement("div");
+    item.className = "job-file";
+
+    const label = document.createElement("button");
+    label.type = "button";
+    label.className = "job-file-name";
+    label.dataset.filePath = file.path;
+    label.dataset.action = "file-open";
+    label.textContent = file.name;
+    label.title = file.path;
+
+    const size = document.createElement("span");
+    size.className = "job-file-size";
+    size.textContent = formatBytes(file.size);
+
+    const open = makeAction("file-open", "Open file", ICONS.open);
+    open.dataset.filePath = file.path;
+    const reveal = makeAction("file-folder", "Show in folder", ICONS.folder);
+    reveal.dataset.filePath = file.path;
+
+    item.append(label, size, open, reveal);
+    row.files.append(item);
+  }
 }
 
 function updateRow(row, job) {
@@ -336,6 +378,15 @@ function updateRow(row, job) {
   const error = job.error || "";
   setText(row.error, error);
   row.error.title = error;
+
+  const files = Array.isArray(job.files) ? job.files : [];
+  const multiFile = files.length > 1;
+  if (multiFile) renderJobFiles(row, files);
+  setHidden(row.filesToggle, !multiFile);
+  if (!multiFile) row.root.dataset.filesOpen = "";
+  const openFiles = row.root.dataset.filesOpen === "1";
+  setHidden(row.files, !multiFile || !openFiles);
+  row.filesToggle.classList.toggle("active", multiFile && openFiles);
 
   setHidden(row.pause, !isActive(job));
   setHidden(row.resume, !(job.state === "paused" || job.state === "error"));
@@ -814,6 +865,34 @@ els.clearHistory.addEventListener("click", async () => {
   }
 });
 
+async function removeJobWithConfirm(id, row) {
+  const label = row?.querySelector(".job-name")?.textContent || "this download";
+  if (!window.confirm(`Delete "${label}" and its file(s)?`)) return;
+  await invoke("remove_job", { id, deleteFiles: true });
+}
+
+async function handleFileAction(button, row) {
+  if (!row) return false;
+  if (button.dataset.action === "files") {
+    const open = row.dataset.filesOpen === "1";
+    row.dataset.filesOpen = open ? "" : "1";
+    const panel = row.querySelector(".job-files");
+    if (panel) panel.hidden = open;
+    button.classList.toggle("active", !open);
+    button.title = open ? "Show files" : "Hide files";
+    return true;
+  }
+
+  const path = button.dataset.filePath;
+  if (!path) return false;
+  if (button.dataset.action === "file-folder") {
+    await invoke("reveal_path", { path });
+  } else {
+    await invoke("open_file", { path });
+  }
+  return true;
+}
+
 els.jobs.addEventListener("click", async (event) => {
   const button = event.target.closest("button[data-action]");
   if (!button || button.disabled) return;
@@ -824,6 +903,7 @@ els.jobs.addEventListener("click", async (event) => {
 
   button.disabled = true;
   try {
+    if (await handleFileAction(button, row)) return;
     if (button.dataset.action === "pause") {
       await invoke("pause_job", { id });
     } else if (button.dataset.action === "resume") {
@@ -831,7 +911,7 @@ els.jobs.addEventListener("click", async (event) => {
     } else if (button.dataset.action === "folder") {
       await invoke("open_folder", { id });
     } else if (button.dataset.action === "remove") {
-      await invoke("remove_job", { id, deleteFiles: false });
+      await removeJobWithConfirm(id, row);
     }
   } catch (err) {
     toast(errorText(err), "bad");
@@ -852,6 +932,7 @@ els.history.addEventListener("click", async (event) => {
 
   button.disabled = true;
   try {
+    if (await handleFileAction(button, row)) return;
     if (type === "job") {
       if (button.dataset.action === "pause") {
         await invoke("pause_job", { id });
@@ -860,7 +941,7 @@ els.history.addEventListener("click", async (event) => {
       } else if (button.dataset.action === "folder") {
         await invoke("open_folder", { id });
       } else if (button.dataset.action === "remove") {
-        await invoke("remove_job", { id, deleteFiles: false });
+        await removeJobWithConfirm(id, row);
       }
     } else {
       const entry = history.find((item) => item.id === id);

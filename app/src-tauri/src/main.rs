@@ -114,6 +114,14 @@ struct JobRecord {
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+struct JobFile {
+    name: String,
+    path: String,
+    size: u64,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct JobView {
     id: String,
     url: String,
@@ -126,6 +134,9 @@ struct JobView {
     eta_secs: Option<f64>,
     error: Option<String>,
     path: Option<String>,
+    /// Every file this job produced. Telegram/MEGA albums and torrents can
+    /// contain more than one; the main window lists them on demand.
+    files: Vec<JobFile>,
     started_at: u64,
 }
 
@@ -355,6 +366,7 @@ fn register_service_job(
             eta_secs: None,
             error: None,
             path: None,
+            files: Vec::new(),
             started_at: now_millis() as u64,
         },
         connections: 1,
@@ -376,6 +388,55 @@ fn register_service_job(
         emit_view(app, view);
     }
     id
+}
+
+fn files_from_paths(paths: &[PathBuf]) -> Vec<JobFile> {
+    paths
+        .iter()
+        .filter_map(|path| {
+            let name = path.file_name()?.to_str()?.to_string();
+            let size = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+            Some(JobFile {
+                name,
+                path: path.to_string_lossy().into_owned(),
+                size,
+            })
+        })
+        .collect()
+}
+
+/// Torrent jobs can produce a folder of files. List them so the main window
+/// can expand the row and open one file at a time.
+fn files_in_directory(dir: &Path) -> Vec<JobFile> {
+    let mut files = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(path) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&path) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                if let Some(name) = path.file_name().and_then(|value| value.to_str()) {
+                    files.push(JobFile {
+                        name: name.to_string(),
+                        path: path.to_string_lossy().into_owned(),
+                        size: meta.len(),
+                    });
+                }
+                if files.len() >= 500 {
+                    return files;
+                }
+            }
+        }
+    }
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    files
 }
 
 fn complete_service_job(app: &AppHandle, id: &str, paths: &[PathBuf]) {
@@ -402,6 +463,7 @@ fn complete_service_job(app: &AppHandle, id: &str, paths: &[PathBuf]) {
             }
             rec.view.path = Some(path.to_string_lossy().into_owned());
         }
+        rec.view.files = files_from_paths(paths);
     });
 }
 
@@ -1065,6 +1127,8 @@ struct VideoFormatOption {
     height: Option<u32>,
     ext: String,
     size: Option<u64>,
+    /// The size comes from `filesize_approx` or a bitrate estimate.
+    size_approx: bool,
     audio_only: bool,
 }
 
@@ -1081,6 +1145,25 @@ struct VideoInfoView {
 
 fn format_size(format: &YtDlpMediaFormat) -> Option<u64> {
     format.filesize.or(format.filesize_approx)
+}
+
+/// yt-dlp does not know the size of every stream (notably some VP9/AV1
+/// renditions). Estimate it from the reported bitrate and duration so the
+/// picker can still show a useful number.
+fn estimated_size(format: &YtDlpMediaFormat, duration: Option<f64>) -> Option<u64> {
+    if let Some(size) = format_size(format) {
+        return Some(size);
+    }
+    let tbr = format.tbr?;
+    let duration = duration?;
+    if tbr <= 0.0 || duration <= 0.0 {
+        return None;
+    }
+    Some((tbr * 1000.0 / 8.0 * duration).round() as u64)
+}
+
+fn approximate(format: &YtDlpMediaFormat) -> bool {
+    format.filesize.is_none()
 }
 
 /// Turn yt-dlp's format list into the handful of choices a person expects:
@@ -1153,8 +1236,30 @@ fn build_video_formats(info: &YtDlpInfo, ffmpeg: bool) -> Vec<VideoFormatOption>
         }
         let better = by_height.get(&height).map_or(true, |current| {
             let score = |candidate: &YtDlpMediaFormat| {
-                let mp4 = candidate.ext.as_deref() == Some("mp4");
-                (mp4 as u8, candidate.tbr.unwrap_or(0.0))
+                let codec = candidate.vcodec.as_deref().unwrap_or("");
+                // H.264/AV1 in MP4 merge cleanly with the M4A audio track;
+                // VP9 usually forces a MKV container.
+                let codec_rank = if codec.starts_with("avc1") {
+                    3
+                } else if codec.starts_with("av01") {
+                    2
+                } else if codec.starts_with("vp") {
+                    1
+                } else {
+                    0
+                };
+                let ext_rank = match candidate.ext.as_deref() {
+                    Some("mp4") => 2,
+                    Some("webm") => 1,
+                    _ => 0,
+                };
+                let size = estimated_size(candidate, info.duration).is_some();
+                (
+                    codec_rank,
+                    size as u8,
+                    ext_rank,
+                    (candidate.tbr.unwrap_or(0.0) * 10.0) as u64,
+                )
             };
             score(format) > score(current)
         });
@@ -1163,6 +1268,7 @@ fn build_video_formats(info: &YtDlpInfo, ffmpeg: bool) -> Vec<VideoFormatOption>
         }
     }
 
+    let audio_approx = audio.map(approximate).unwrap_or(false);
     let mut options = Vec::new();
     for (height, format) in by_height.iter().rev() {
         let has_audio = format
@@ -1180,12 +1286,19 @@ fn build_video_formats(info: &YtDlpInfo, ffmpeg: bool) -> Vec<VideoFormatOption>
                 None => format.format_id.clone().unwrap_or_default(),
             }
         };
-        let size = if has_audio {
-            format_size(format)
+        let video_size = estimated_size(format, info.duration);
+        let (size, size_approx) = if has_audio {
+            (video_size, approximate(format))
         } else {
-            format_size(format).map(|video| {
-                video.saturating_add(audio_hint.as_ref().and_then(|hint| hint.1).unwrap_or(0))
-            })
+            let audio_size = audio_hint.as_ref().and_then(|hint| hint.1);
+            match (video_size, audio_size) {
+                (Some(video), Some(audio)) => (
+                    Some(video.saturating_add(audio)),
+                    approximate(format) || audio_approx || audio_hint.is_some(),
+                ),
+                (Some(video), None) => (Some(video), true),
+                (None, _) => (None, true),
+            }
         };
         // Separate video+audio streams are merged into MP4 by ffmpeg.
         let ext = if !has_audio && ffmpeg {
@@ -1199,6 +1312,7 @@ fn build_video_formats(info: &YtDlpInfo, ffmpeg: bool) -> Vec<VideoFormatOption>
             height: Some(*height),
             ext,
             size,
+            size_approx,
             audio_only: false,
         });
     }
@@ -1220,6 +1334,7 @@ fn build_video_formats(info: &YtDlpInfo, ffmpeg: bool) -> Vec<VideoFormatOption>
             height: None,
             ext,
             size: audio_size,
+            size_approx: audio_approx,
             audio_only: true,
         });
     }
@@ -1415,6 +1530,7 @@ fn job_state(app: &AppHandle, id: &str) -> Option<String> {
     jobs.get(id).map(|rec| rec.view.state.clone())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn spawn_yt_dlp(
     app: AppHandle,
     id: String,
@@ -1423,6 +1539,7 @@ async fn spawn_yt_dlp(
     filename: Option<String>,
     format: Option<String>,
     audio_only: bool,
+    expected_size: Option<u64>,
 ) -> Result<(), String> {
     let binary = ensure_yt_dlp(&app)
         .await
@@ -1442,11 +1559,26 @@ async fn spawn_yt_dlp(
     }
     .unwrap_or_default();
 
+    // The user may press Cancel while yt-dlp is still resolving metadata.
+    if cancel.is_cancelled() {
+        update_job(&app, &id, |rec| {
+            rec.view.state = "paused".into();
+            rec.view.speed_bps = 0.0;
+            rec.view.eta_secs = None;
+            rec.view.error = None;
+            rec.cancel = None;
+        });
+        return Ok(());
+    }
+
     // Metadata lookup can take several seconds on Facebook/Instagram. Mark the
     // job as active first so the UI shows work in flight instead of "starting".
     update_job(&app, &id, |rec| {
         rec.view.state = "downloading".into();
         rec.view.error = None;
+        if let Some(size) = expected_size {
+            rec.view.total = size;
+        }
     });
 
     let info = match yt_dlp_info(&binary, &url, &selector).await {
@@ -1458,6 +1590,18 @@ async fn spawn_yt_dlp(
             None
         }
     };
+
+    // Cancelling during the metadata lookup must not start a fresh transfer.
+    if cancel.is_cancelled() {
+        update_job(&app, &id, |rec| {
+            rec.view.state = "paused".into();
+            rec.view.speed_bps = 0.0;
+            rec.view.eta_secs = None;
+            rec.view.error = None;
+            rec.cancel = None;
+        });
+        return Ok(());
+    }
 
     let marker = info.as_ref().and_then(|info| info.id.clone());
     let title = info
@@ -1474,13 +1618,16 @@ async fn spawn_yt_dlp(
             })
         })
         .unwrap_or_else(|| display_name(&url));
-    let total = info.as_ref().map(yt_dlp_total).unwrap_or(0);
+    let reported_total = info.as_ref().map(yt_dlp_total).unwrap_or(0);
 
     update_job(&app, &id, |rec| {
         rec.view.state = "downloading".into();
         rec.view.name = title.clone();
-        if total > 0 {
-            rec.view.total = total;
+        // A fragmented video stream has no known size, so `yt-dlp -J` often
+        // only reports the audio stream here (e.g. 4.29 MB). Keep the size the
+        // user picked in the dialog unless the real total is larger.
+        if reported_total > rec.view.total {
+            rec.view.total = reported_total;
         }
         rec.view.error = None;
     });
@@ -1550,6 +1697,14 @@ async fn spawn_yt_dlp(
         let mut reader = tokio::io::BufReader::new(stdout);
         let mut buf = String::new();
         let mut line: Vec<u8> = Vec::new();
+        // yt-dlp downloads the video and audio as separate streams. Every
+        // stream starts with a `[download] Destination:` line, and fragmented
+        // streams (DASH/HLS) refine their size estimate as they go. Track the
+        // finished streams by their real file size and let the current stream
+        // contribute its latest estimate. Actual downloaded bytes come from
+        // `start_service_progress`, which watches the files on disk.
+        let mut stream_total: Option<u64> = None;
+        let mut completed_bytes: u64 = 0;
         loop {
             line.clear();
             // Read raw bytes: media titles are not guaranteed to be valid
@@ -1559,14 +1714,34 @@ async fn spawn_yt_dlp(
                 Ok(0) | Err(_) => break,
                 Ok(_) => {
                     let text = String::from_utf8_lossy(&line);
-                    // Some sites (Facebook reels, Instagram) do not expose a
-                    // size during metadata lookup. yt-dlp still reports the
-                    // stream size in its progress lines, so fill the total in
-                    // as soon as one arrives and the bar can move.
-                    if let Some(total) = parse_yt_dlp_total_size(&text) {
+                    if text.contains("[download] Destination:") {
+                        // A new stream begins: bank the final size of the one
+                        // that just finished.
+                        if let Some(previous) = stream_total.take() {
+                            completed_bytes = completed_bytes.saturating_add(previous);
+                        }
+                    }
+                    let reported = parse_yt_dlp_total_size(&text);
+                    if let Some(total) = reported {
+                        stream_total = Some(total);
+                    }
+                    if let Some(total) = stream_total {
+                        let aggregate = completed_bytes.saturating_add(total);
+                        // Until the second stream starts, the reported size only
+                        // covers the video track. Showing it as the total makes
+                        // the bar jump from 100% back to 45% later, so keep the
+                        // combined size from the dialog until both streams are
+                        // accounted for.
+                        let display_total = if completed_bytes > 0 {
+                            aggregate
+                        } else {
+                            expected_size.map_or(aggregate, |expected| expected.max(aggregate))
+                        };
                         update_job(&stdout_app, &stdout_id, |rec| {
-                            if rec.view.total == 0 {
-                                rec.view.total = total;
+                            // Ignore the tiny seed estimate of a fragmented
+                            // stream; start moving once it is meaningful.
+                            if display_total >= 1_048_576 || expected_size.is_some() {
+                                rec.view.total = display_total;
                             }
                         });
                     }
@@ -1585,9 +1760,23 @@ async fn spawn_yt_dlp(
     let status = tokio::select! {
         result = child.wait() => result.map_err(|e| format!("yt-dlp failed: {e}"))?,
         _ = cancel.cancelled() => {
+            // yt-dlp re-executes itself on Windows, so killing only the direct
+            // child leaves the real downloader running (and holding the file).
+            if let Some(pid) = child.id() {
+                kill_process_tree(pid).await;
+            }
             let _ = child.kill().await;
             let _ = stdout_task.await;
             let _ = stderr_task.await;
+            // Keep the job in the main window as a stopped download; the
+            // partial fragments are only removed when the user deletes it.
+            update_job(&app, &id, |rec| {
+                rec.view.state = "paused".into();
+                rec.view.speed_bps = 0.0;
+                rec.view.eta_secs = None;
+                rec.view.error = None;
+                rec.cancel = None;
+            });
             return Ok(());
         }
     };
@@ -1698,6 +1887,9 @@ struct DownloadSpec {
     category: Option<String>,
     yt_format: Option<String>,
     audio_only: bool,
+    /// Sum of the video and audio streams picked in the dialog. yt-dlp reports
+    /// each stream separately, so this is the total the popup should show.
+    expected_size: Option<u64>,
 }
 
 async fn start_download(app: &AppHandle, spec: DownloadSpec) -> Result<JobView, String> {
@@ -1710,6 +1902,7 @@ async fn start_download(app: &AppHandle, spec: DownloadSpec) -> Result<JobView, 
         category,
         yt_format,
         audio_only,
+        expected_size,
     } = spec;
     let source = source.as_str();
     let url = url.trim().to_string();
@@ -1766,11 +1959,12 @@ async fn start_download(app: &AppHandle, spec: DownloadSpec) -> Result<JobView, 
             .to_string(),
             state: "starting".to_string(),
             downloaded: 0,
-            total: 0,
+            total: expected_size.unwrap_or(0),
             speed_bps: 0.0,
             eta_secs: None,
             error: None,
             path: None,
+            files: Vec::new(),
             started_at: now_millis() as u64,
         },
         connections: connections.unwrap_or(8).clamp(1, 32),
@@ -1830,6 +2024,7 @@ async fn start_download(app: &AppHandle, spec: DownloadSpec) -> Result<JobView, 
                 requested_filename,
                 yt_format,
                 audio_only,
+                expected_size,
             )
             .await
             {
@@ -1924,6 +2119,7 @@ fn spawn_http(app: AppHandle, id: String, url: String) {
                         rec.view.name = name.to_string();
                     }
                     rec.view.path = Some(path.to_string_lossy().into_owned());
+                    rec.view.files = files_from_paths(std::slice::from_ref(&path));
                     rec.cancel = None;
                 });
                 record_completion(&app, &id, bytes, sha256);
@@ -2080,6 +2276,12 @@ fn spawn_torrent_monitor(app: AppHandle, id: String, job: TorrentJob) {
                     rec.view.speed_bps = 0.0;
                     rec.view.eta_secs = None;
                     rec.view.path = Some(path.clone());
+                    let output = PathBuf::from(&path);
+                    rec.view.files = if output.is_dir() {
+                        files_in_directory(&output)
+                    } else {
+                        files_from_paths(std::slice::from_ref(&output))
+                    };
                 } else if errored {
                     rec.view.state = "error".into();
                     rec.view.speed_bps = 0.0;
@@ -2186,6 +2388,9 @@ async fn spawn_telegram_download(app: AppHandle, id: String, url: String) -> Res
                 .local_path
                 .as_ref()
                 .map(|p| p.to_string_lossy().to_string());
+            if let Some(path) = downloaded_file.local_path.as_ref() {
+                rec.view.files = files_from_paths(std::slice::from_ref(path));
+            }
             if let Some(name) = downloaded_file
                 .local_path
                 .as_ref()
@@ -2229,6 +2434,7 @@ async fn add_download(
                 category: None,
                 yt_format: None,
                 audio_only: false,
+                expected_size: None,
             },
         )
         .await
@@ -2314,6 +2520,7 @@ async fn resume_job(app: AppHandle, id: String) -> Result<(), String> {
                 filename,
                 None,
                 false,
+                None,
             )
             .await
             {
@@ -2341,6 +2548,12 @@ fn delete_job_files_once(app: &AppHandle, record: &JobRecord) -> bool {
     if let Some(path) = record.view.path.as_deref() {
         bases.push(PathBuf::from(path));
     }
+    for file in &record.view.files {
+        let path = PathBuf::from(&file.path);
+        if !bases.contains(&path) {
+            bases.push(path);
+        }
+    }
     if let Some(name) = record.filename.as_deref() {
         bases.push(dir.join(name));
     }
@@ -2357,7 +2570,11 @@ fn delete_job_files_once(app: &AppHandle, record: &JobRecord) -> bool {
             candidates.push(PathBuf::from(name));
         }
         for path in candidates {
-            if path.exists() && std::fs::remove_file(&path).is_err() {
+            if path.is_dir() {
+                if std::fs::remove_dir_all(&path).is_err() {
+                    remaining = true;
+                }
+            } else if path.exists() && std::fs::remove_file(&path).is_err() {
                 remaining = true;
             }
         }
@@ -2388,6 +2605,50 @@ fn delete_job_files_once(app: &AppHandle, record: &JobRecord) -> bool {
             }
         }
     }
+
+    // yt-dlp also leaves complete per-format files behind when a merged
+    // download is cancelled between the video and audio streams, for example
+    // `Title [id].f137.mp4` and `Title [id].f140.m4a`. Those share the chosen
+    // file stem, so sweep the whole prefix for video jobs.
+    if record.view.kind == "video" {
+        if let Some(name) = record.filename.as_deref() {
+            let stem = Path::new(name)
+                .file_stem()
+                .and_then(|value| value.to_str())
+                .unwrap_or(name);
+            if stem.len() >= 8 {
+                if let Ok(entries) = std::fs::read_dir(&dir) {
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        let file_name = path
+                            .file_name()
+                            .and_then(|value| value.to_str())
+                            .unwrap_or("");
+                        let Some(rest) = file_name.strip_prefix(stem) else {
+                            continue;
+                        };
+                        // Only touch yt-dlp's per-format artifacts such as
+                        // `.f269.mp4`, never arbitrary files whose names happen
+                        // to share the chosen stem.
+                        let format_file = rest.strip_prefix(".f").is_some_and(|tail| {
+                            tail.chars().take_while(char::is_ascii_digit).count() > 0
+                        });
+                        if !format_file {
+                            continue;
+                        }
+                        if path.is_dir() {
+                            if std::fs::remove_dir_all(&path).is_err() {
+                                remaining = true;
+                            }
+                        } else if std::fs::remove_file(&path).is_err() {
+                            remaining = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     remaining
 }
 
@@ -3760,6 +4021,11 @@ async fn start_pending_job(app: &AppHandle, id: &str, format: Option<String>, au
         pending.state = "downloading".to_string();
         pending.error = None;
     });
+    let expected_size = format
+        .as_deref()
+        .and_then(|selected| item.formats.iter().find(|entry| entry.id == selected))
+        .and_then(|entry| entry.size)
+        .filter(|_| item.video);
     let result = start_download(
         app,
         DownloadSpec {
@@ -3771,6 +4037,7 @@ async fn start_pending_job(app: &AppHandle, id: &str, format: Option<String>, au
             category: Some(item.category.clone()),
             yt_format: format,
             audio_only,
+            expected_size,
         },
     )
     .await;
@@ -3845,7 +4112,10 @@ fn watch_pending_job(app: AppHandle, pending_id: String, job_id: String) {
                     pending.size = Some(downloaded);
                 }
             });
-            if matches!(state.as_str(), "completed" | "error") {
+            if matches!(state.as_str(), "completed" | "error" | "paused") {
+                break;
+            }
+            if pending_by_id(&app, &pending_id).is_none() {
                 break;
             }
         }
@@ -3891,12 +4161,14 @@ fn ensure_prompt_window(app: &AppHandle) -> Result<(), String> {
     .build()
     .map_err(|e| e.to_string())?;
 
-    let close_app = app.clone();
+    let hide_window = window.clone();
     window.on_window_event(move |event| {
         if let WindowEvent::CloseRequested { api, .. } = event {
+            // Closing the dialog only hides it. A transfer keeps running and
+            // can be reopened from the main window; the Cancel button is the
+            // only thing that stops a download.
             api.prevent_close();
-            // Closing the dialog is the same as pressing Cancel.
-            cancel_pending_internal(&close_app, None);
+            let _ = hide_window.hide();
         }
     });
     Ok(())
@@ -3937,12 +4209,23 @@ fn cancel_pending_internal(app: &AppHandle, id: Option<&str>) -> Option<PendingV
 
     if let Some(item) = removed {
         if let Some(job_id) = item.job_id {
-            // Cancel and delete the partial transfer when the user dismisses a
-            // running download. Completed files are left alone.
-            let delete = item.state != "completed";
-            let app = app.clone();
-            tauri::async_runtime::spawn(async move {
-                let _ = remove_job(app, job_id, Some(delete)).await;
+            // Stop the transfer but keep the row (and its partial file) in the
+            // main window. Deleting is an explicit action there.
+            let cancel = {
+                let st = app.state::<AppState>();
+                let jobs = st.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                jobs.get(&job_id).and_then(|rec| rec.cancel.clone())
+            };
+            if let Some(token) = cancel {
+                token.cancel();
+            }
+            update_job(app, &job_id, |rec| {
+                if rec.view.state != "completed" {
+                    rec.view.state = "paused".into();
+                    rec.view.speed_bps = 0.0;
+                    rec.view.eta_secs = None;
+                    rec.view.error = None;
+                }
             });
         }
     }
@@ -3952,6 +4235,19 @@ fn cancel_pending_internal(app: &AppHandle, id: Option<&str>) -> Option<PendingV
 
 #[tauri::command]
 fn get_pending(app: AppHandle) -> Option<PendingView> {
+    pending_view(&app)
+}
+
+#[tauri::command]
+fn hide_download_prompt(app: AppHandle) {
+    if let Some(window) = app.get_webview_window("download-prompt") {
+        let _ = window.hide();
+    }
+}
+
+#[tauri::command]
+fn show_download_prompt(app: AppHandle) -> Option<PendingView> {
+    show_prompt(&app);
     pending_view(&app)
 }
 
@@ -5181,6 +5477,8 @@ fn main() {
             browser_go_home,
             set_browser_home,
             get_pending,
+            hide_download_prompt,
+            show_download_prompt,
             get_video_formats,
             confirm_pending,
             complete_pending,

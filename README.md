@@ -47,9 +47,13 @@ Download the newest files from
 - **Chromium extension:** `download-manager-chromium.zip` — unzip, open
   `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and
   pick the unzipped folder. Works in Chrome, Edge, Brave, Opera, Vivaldi, and Arc.
-- **Firefox extension:** `download-manager-firefox.zip` — open
+- **Firefox extension:** `download-manager-firefox.zip` — unzip, open
   `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on**, and
-  pick `manifest.json` inside the zip.
+  pick `manifest.json` inside the folder. Normal Firefox cannot permanently
+  install unsigned add-ons; use the temporary add-on, sign it with the free AMO
+  keys via [`extension/sign-firefox.ps1`](extension/sign-firefox.ps1), or use
+  Developer Edition/Nightly. Full steps:
+  [`extension/README.md`](extension/README.md#firefox--librewolf--waterfox).
 
 The desktop app must be running for the extension to send downloads; the popup
 shows whether the local bridge on port `6801` is reachable.

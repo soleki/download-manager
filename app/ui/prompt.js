@@ -157,7 +157,8 @@ function selectedFormat() {
 }
 
 function formatSizeLabel(format) {
-  return format && format.size ? formatBytes(format.size) : "";
+  if (!format || !format.size) return "";
+  return `${format.sizeApprox ? "~ " : ""}${formatBytes(format.size)}`;
 }
 
 function renderQuality(item) {
@@ -210,7 +211,8 @@ function updateSizeChip(item) {
     els.kind.hidden = true;
   }
   if (value) {
-    els.size.textContent = format && format.audioOnly ? `~ ${formatBytes(value)}` : formatBytes(value);
+    const prefix = format && format.sizeApprox ? "~ " : "";
+    els.size.textContent = `${prefix}${formatBytes(value)}`;
     els.size.hidden = false;
   } else {
     els.size.hidden = true;
@@ -226,8 +228,12 @@ function renderProgress(item) {
   }
 
   els.progress.hidden = false;
-  const total = Number(item.size) || 0;
+  const reportedTotal = Number(item.size) || 0;
   const downloaded = Number(item.downloaded) || 0;
+  // On completion the backend's byte count is authoritative; the running
+  // estimate can be a little off, so avoid finishing at 93%.
+  const total =
+    state === "completed" && downloaded > 0 ? downloaded : reportedTotal;
   const known = total > 0;
   els.progress.classList.toggle("indeterminate", !known || state !== "downloading");
   els.progressState.textContent =
@@ -318,7 +324,7 @@ function render(item, force = false) {
 
   els.cancel.hidden = false;
   els.cancel.disabled = busy;
-  els.cancel.textContent = state === "downloading" ? "Cancel & delete" : "Cancel";
+  els.cancel.textContent = state === "completed" ? "Close" : "Cancel";
 
   const exists = Boolean(item.targetExists);
   if (state === "duplicate" && exists) {
@@ -426,18 +432,34 @@ async function finish(id) {
 
 async function cancel() {
   if (!current || busy) return;
+  if (current.state === "completed") {
+    finish(current.id);
+    return;
+  }
   busy = true;
   els.start.disabled = true;
   els.cancel.disabled = true;
   try {
     const next = await invoke("cancel_pending", { id: current.id });
-    if (next) render(next, true);
-    else clear();
+    if (next) {
+      render(next, true);
+    } else {
+      clear();
+      await hidePrompt();
+    }
   } catch (err) {
     showError(errorText(err));
     els.cancel.disabled = false;
   } finally {
     busy = false;
+  }
+}
+
+async function hidePrompt() {
+  try {
+    await invoke("hide_download_prompt");
+  } catch {
+    /* the X button does the same thing natively */
   }
 }
 
@@ -464,7 +486,7 @@ els.form.addEventListener("submit", (event) => {
 document.addEventListener("keydown", (event) => {
   if (event.key === "Escape") {
     event.preventDefault();
-    cancel();
+    hidePrompt();
     return;
   }
   if (event.key === "Enter" && !event.shiftKey) {

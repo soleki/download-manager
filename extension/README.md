@@ -50,31 +50,62 @@ Start the Desktop app first — the extension talks to `http://127.0.0.1:6801`
 The packaged file is `extension/dist/download-manager-firefox.zip`. The
 unpacked build is `extension/dist/firefox`.
 
-**Temporary install (works in release Firefox):**
+Release Firefox only installs add-ons signed by Mozilla. Loading the folder
+directly therefore shows **“This add-on could not be installed because it
+appears to be corrupt”** or **“…cannot be verified”**. Pick one of the three
+options below.
+
+#### Option A — Temporary install (no accounts, works in normal Firefox)
+
+This is the quickest path. Firefox keeps the add-on until it is closed.
 
 1. Start the desktop app so the local bridge is listening.
 2. In Firefox, open `about:debugging#/runtime/this-firefox`.
 3. Click **Load Temporary Add-on…**.
-4. Select `D:\Download manager\extension\dist\firefox\manifest.json`
-   (or any file inside that folder).
+4. Select `extension/dist/firefox/manifest.json` (or any file inside that
+   folder).
 5. When Firefox asks for permissions, click **Allow**. The toolbar icon appears.
 6. Optional: pin it via the extensions puzzle-piece menu.
 
-Temporary add-ons are removed when Firefox closes. Repeat the steps after a
-restart, or use a permanent install below.
+After restarting Firefox, repeat steps 2–4. The extension keeps its settings,
+so this takes only a few seconds.
 
-**Permanent install:**
+#### Option B — Sign it yourself (permanent, free)
 
-- Mozilla signs extensions. Submit `download-manager-firefox.zip` to
-  [addons.mozilla.org](https://addons.mozilla.org/developers/) (AMO), or sign it
-  locally with
-  `npx web-ext sign --source-dir extension/dist/firefox --api-key ... --api-secret ...`.
-  Then open the signed `.xpi` in Firefox.
-- For local use without signing, install
-  [Firefox Developer Edition](https://www.mozilla.org/firefox/developer/) or
-  Nightly, open `about:config`, set
-  `xpinstall.signatures.required` to `false`, then drag the zip/XPI into a
-  Firefox window. Release Firefox ignores that setting.
+Mozilla signs add-ons for free, including *unlisted* ones that never appear in
+the public gallery.
+
+1. Create the build: `powershell -File .\build.ps1` (from `extension/`).
+2. Get API keys at
+   [addons.mozilla.org/developers/addon/api/key](https://addons.mozilla.org/developers/addon/api/key/).
+3. Run the helper in this folder:
+
+   ```powershell
+   $env:AMO_JWT_ISSUER = "user:123456:789"
+   $env:AMO_JWT_SECRET = "0123456789abcdef..."
+   powershell -NoProfile -ExecutionPolicy Bypass -File .\sign-firefox.ps1
+   ```
+
+   Or call web-ext directly:
+
+   ```powershell
+   npx --yes web-ext sign --source-dir dist/firefox --artifacts-dir dist/signed `
+     --api-key $env:AMO_JWT_ISSUER --api-secret $env:AMO_JWT_SECRET --channel unlisted
+   ```
+
+4. Open the resulting `dist/signed/*.xpi` in Firefox and confirm the install.
+   It now survives restarts and updates.
+
+#### Option C — Developer Edition / Nightly (no signing)
+
+Release Firefox ignores `xpinstall.signatures.required`. Developer Edition and
+Nightly honour it:
+
+1. Install [Firefox Developer Edition](https://www.mozilla.org/firefox/developer/)
+   or Nightly.
+2. Open `about:config` and set `xpinstall.signatures.required` to `false`.
+3. Go to `about:addons` → gear icon → **Install Add-on From File…** and choose
+   `extension/dist/download-manager-firefox.zip`.
 
 Firefox requires `browser_specific_settings.gecko.id`; this build uses
 `download-manager@local`, so keep it unchanged when re-signing.

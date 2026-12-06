@@ -12,6 +12,7 @@
   var button = null;
   var activeVideo = null;
   var hoverVideo = null;
+  var lastPointer = null;
   var buttonHover = false;
   var bound = new WeakSet();
   var videos = [];
@@ -180,9 +181,54 @@
     });
   }
 
+  // Which video is under a point? Player sites cover the <video> with control
+  // layers, so hit-test the rectangles instead of relying on event targets.
+  function videoAt(x, y) {
+    var best = null;
+    var bestArea = 0;
+    var live = [];
+    for (var i = 0; i < videos.length; i += 1) {
+      var video = videos[i];
+      if (!video.isConnected) continue;
+      live.push(video);
+      var rect = video.getBoundingClientRect();
+      if (
+        rect.width < 80 ||
+        rect.height < 50 ||
+        x < rect.left ||
+        x > rect.right ||
+        y < rect.top ||
+        y > rect.bottom
+      ) {
+        continue;
+      }
+      var area = rect.width * rect.height;
+      if (area > bestArea) {
+        bestArea = area;
+        best = video;
+      }
+    }
+    videos = live;
+    return best;
+  }
+
   function updatePosition() {
     buildUi();
     if (!button) return;
+
+    // Re-hit-test the last known pointer position so scrolling or layout
+    // changes cannot leave the button visible after the cursor has left the
+    // picture (pointermove is not emitted by scrolling).
+    if (lastPointer && !buttonHover && !document.fullscreenElement) {
+      var under = videoAt(lastPointer.x, lastPointer.y);
+      if (under !== hoverVideo) {
+        hoverVideo = under;
+        if (under) {
+          bind(under);
+          activate(under);
+        }
+      }
+    }
 
     var video = activeVideo;
     if (!video || !video.isConnected) {
@@ -327,33 +373,8 @@
     // "is the pointer on a video element?" is usually false. Hit-test the
     // pointer against every known video's rectangle instead.
     function trackPointer(event) {
-      var x = event.clientX;
-      var y = event.clientY;
-      var best = null;
-      var bestArea = 0;
-      var live = [];
-      for (var i = 0; i < videos.length; i += 1) {
-        var video = videos[i];
-        if (!video.isConnected) continue;
-        live.push(video);
-        var rect = video.getBoundingClientRect();
-        if (
-          rect.width < 80 ||
-          rect.height < 50 ||
-          x < rect.left ||
-          x > rect.right ||
-          y < rect.top ||
-          y > rect.bottom
-        ) {
-          continue;
-        }
-        var area = rect.width * rect.height;
-        if (area > bestArea) {
-          bestArea = area;
-          best = video;
-        }
-      }
-      videos = live;
+      lastPointer = { x: event.clientX, y: event.clientY };
+      var best = videoAt(event.clientX, event.clientY);
       if (best !== hoverVideo) {
         hoverVideo = best;
         if (best) {
@@ -369,6 +390,7 @@
       capture: true,
     });
     document.addEventListener("pointerleave", function () {
+      lastPointer = null;
       if (hoverVideo) {
         hoverVideo = null;
         updatePosition();
