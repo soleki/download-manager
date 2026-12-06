@@ -95,12 +95,20 @@
     return "";
   }
 
+  function isVideoSite() {
+    return /(^|\.)(youtube\.com|youtu\.be|facebook\.com|fb\.watch|instagram\.com)$/i.test(
+      location.hostname,
+    );
+  }
+
   function onClick(event) {
     event.preventDefault();
     event.stopPropagation();
     if (!activeVideo || button.disabled) return;
 
-    var url = directUrl(activeVideo) || location.href;
+    // These hosts need the page URL so the desktop app can resolve a proper
+    // video stream instead of a short-lived media fragment.
+    var url = (isVideoSite() ? "" : directUrl(activeVideo)) || location.href;
     button.disabled = true;
     if (resetTimer) clearTimeout(resetTimer);
 
@@ -192,6 +200,33 @@
       for (var i = 0; i < videos.length; i += 1) bind(videos[i]);
     }
   }
+
+  // YouTube shows a full-screen cookie-consent dialog on first visit. It grabs
+  // keyboard focus, so the search box looks clickable but never receives typed
+  // characters. Rejecting it also cuts tracking cookies.
+  function dismissConsent() {
+    if (!/(^|\.)youtube\.com$/i.test(location.hostname)) return;
+    var buttons = document.querySelectorAll(
+      "ytd-consent-bump-v2-lightbox button, ytd-consent-bump-v2-lightbox a[role='button']",
+    );
+    for (var i = 0; i < buttons.length; i += 1) {
+      var button = buttons[i];
+      var label = (button.getAttribute("aria-label") || "").toLowerCase();
+      var text = (button.innerText || "").trim().toLowerCase();
+      if (
+        (label.indexOf("reject") >= 0 || text === "reject all") &&
+        button.getClientRects().length > 0
+      ) {
+        button.click();
+        return;
+      }
+    }
+  }
+
+  // Run independently of the overlay setup so a page with no <video> (the
+  // YouTube home/search page) still dismisses the consent wall.
+  dismissConsent();
+  setInterval(dismissConsent, 700);
 
   function start() {
     buildUi();

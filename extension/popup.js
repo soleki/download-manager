@@ -2,11 +2,20 @@
 const api = globalThis.browser ?? globalThis.chrome;
 const isFirefox = typeof globalThis.browser !== "undefined";
 
-/** Promise wrapper that works with both callback and promise based APIs. */
-function call(fn, ...args) {
-  if (isFirefox) return fn(...args);
+/**
+ * Promise wrapper that works with both callback and promise based APIs.
+ * `call(api.storage.local, "get", defaults)` binds the method first, which is
+ * required because passing a bare namespace object is not callable.
+ */
+function call(target, method, ...args) {
+  const fn = typeof method === "string" ? target && target[method] : method;
+  if (typeof fn !== "function") {
+    return Promise.reject(new TypeError(`Unknown API method: ${method}`));
+  }
+  const bound = fn.bind(target);
+  if (isFirefox) return Promise.resolve(bound(...args));
   return new Promise((resolve, reject) => {
-    fn(...args, (result) => {
+    bound(...args, (result) => {
       const err = api.runtime.lastError;
       if (err) reject(new Error(err.message));
       else resolve(result);

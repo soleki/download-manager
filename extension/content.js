@@ -88,6 +88,12 @@
     return "";
   }
 
+  function isVideoSite() {
+    return /(^|\.)(youtube\.com|youtu\.be|facebook\.com|fb\.watch|instagram\.com)$/i.test(
+      location.hostname,
+    );
+  }
+
   function onClick(event) {
     event.preventDefault();
     event.stopPropagation();
@@ -95,7 +101,9 @@
 
     button.disabled = true;
     if (resetTimer) clearTimeout(resetTimer);
-    const mediaUrl = directUrl(activeVideo);
+    // These hosts need the page URL so the desktop app can resolve a proper
+    // video stream instead of a short-lived media fragment.
+    const mediaUrl = isVideoSite() ? "" : directUrl(activeVideo);
 
     sendToApp(mediaUrl, location.href).then((ok) => {
       button.innerHTML = ok ? ICON_CHECK : ICON_DOWNLOAD;

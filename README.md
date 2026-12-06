@@ -188,6 +188,24 @@ MEGA support is implemented natively in Rust (`dm-mega`): it talks to the MEGA
 API and performs the same client-side AES key/attribute/content decryption used
 by MegaBasterd, so no Java runtime or `.jar` is needed at runtime.
 
+Both pickers report live progress, speed, and time remaining while files are
+being fetched. MEGA writes its `.part` file progressively, and Telegram's
+preallocated files are measured through the `tdln` process write counters.
+
+### YouTube, Facebook, Instagram, and video pages
+
+Video links (and the download button the embedded browser/extension overlays on
+media) run through `yt-dlp`, which handles site extractors, playlists, and
+separate video/audio streams. The app looks for `yt-dlp` next to the executable,
+then in the app data `bin` folder, and downloads the platform build from the
+official GitHub releases on first use. When `ffmpeg` is available (next to the
+executable or on `PATH`) the streams are merged to MP4 up to 1080p; without it
+the best single MP4/WebM stream is saved. Video jobs show progress, speed, and
+ETA, support pause/resume, and appear in History with source `video`.
+
+Direct media URLs still use the segmented HTTP engine. Streams that return an
+HTML page (expired links, file-viewer pages, ad redirects) are rejected instead
+of being saved as a broken `.html` file.
 
 The app also opens a loopback bridge on `127.0.0.1:6801` for the browser
 extension:

@@ -2,11 +2,20 @@
 const api = globalThis.browser ?? globalThis.chrome;
 const isFirefox = typeof globalThis.browser !== "undefined";
 
-/** Promise wrapper that works with both callback and promise based APIs. */
-function call(fn, ...args) {
-  if (isFirefox) return fn(...args);
+/**
+ * Promise wrapper that works with both callback and promise based APIs.
+ * `call(api.downloads, "cancel", id)` binds the method to its namespace before
+ * invoking it; passing a bare namespace object to the API is a TypeError.
+ */
+function call(target, method, ...args) {
+  const fn = typeof method === "string" ? target && target[method] : method;
+  if (typeof fn !== "function") {
+    return Promise.reject(new TypeError(`Unknown API method: ${method}`));
+  }
+  const bound = fn.bind(target);
+  if (isFirefox) return Promise.resolve(bound(...args));
   return new Promise((resolve, reject) => {
-    fn(...args, (result) => {
+    bound(...args, (result) => {
       const err = api.runtime.lastError;
       if (err) reject(new Error(err.message));
       else resolve(result);
@@ -174,17 +183,49 @@ function collectMedia() {
     /\.(mp4|m4v|webm|mkv|mov|avi|flv|ts|m3u8|mpd|mp3|m4a|aac|flac|wav|ogg|opus|jpg|jpeg|png|gif|webp|avif|bmp|svg)(\?|#|$)/i;
   const urls = new Set();
 
+  const add = (value) => {
+    if (!value || typeof value !== "string") return;
+    try {
+      const parsed = new URL(value, document.baseURI);
+      if (/^https?:$/i.test(parsed.protocol)) urls.add(parsed.href);
+    } catch {
+      /* ignore malformed URLs */
+    }
+  };
+
   document.querySelectorAll("video, audio, source, img").forEach((element) => {
     const candidates = [
       element.currentSrc,
       element.src,
       element.getAttribute("data-src"),
       element.getAttribute("data-original"),
+      element.getAttribute("data-lazy-src"),
+      element.getAttribute("srcset"),
     ];
     for (const value of candidates) {
-      if (value && /^https?:/i.test(value) && re.test(value)) urls.add(value);
+      if (!value) continue;
+      // srcset is a comma separated list of "url size" pairs.
+      for (const part of String(value).split(",")) {
+        const candidate = part.trim().split(/\s+/)[0];
+        if (candidate && re.test(candidate)) add(candidate);
+      }
     }
   });
+
+  // Image and video viewers expose the real media only through metadata. This
+  // is what turns "file page -> HTML" downloads into the actual image.
+  document
+    .querySelectorAll(
+      'meta[property="og:image"],meta[property="og:image:url"],' +
+        'meta[property="og:image:secure_url"],meta[name="twitter:image"],' +
+        'meta[name="twitter:image:src"],meta[property="og:video"],' +
+        'meta[property="og:video:url"],meta[property="og:video:secure_url"],' +
+        'meta[name="twitter:player:stream"],link[rel="image_src"]',
+    )
+    .forEach((element) => {
+      const value = element.getAttribute("content") || element.getAttribute("href");
+      if (value) add(value);
+    });
 
   try {
     for (const entry of performance.getEntriesByType("resource")) {
@@ -194,7 +235,7 @@ function collectMedia() {
     /* performance API unavailable */
   }
 
-  return Array.from(urls).slice(0, 60);
+  return Array.from(urls).slice(0, 80);
 }
 
 async function scanTab(tabId) {
@@ -243,10 +284,26 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === "send-media") {
     const tabId = sender && sender.tab ? sender.tab.id : undefined;
     let url = "";
-    if (typeof message.mediaUrl === "string" && /^https?:\/\//i.test(message.mediaUrl)) {
+    const pageUrl =
+      typeof message.pageUrl === "string" && /^https?:\/\//i.test(message.pageUrl)
+        ? message.pageUrl
+        : "";
+    // These sites need yt-dlp's extractor. Their network URLs are often
+    // video-only streams or blob fragments, so always hand the page over.
+    const videoPage =
+      /(^|\.)(youtube\.com|youtu\.be|facebook\.com|fb\.watch|instagram\.com)$/i.test(
+        (() => {
+          try {
+            return new URL(pageUrl).hostname;
+          } catch {
+            return "";
+          }
+        })(),
+      );
+    if (!videoPage && typeof message.mediaUrl === "string" && /^https?:\/\//i.test(message.mediaUrl)) {
       url = message.mediaUrl;
     }
-    if (!url && tabId != null) {
+    if (!url && !videoPage && tabId != null) {
       const sniffed = Array.from(mediaByTab.get(tabId) ?? []);
       // Prefer real video containers over thumbnails or tracker beacons.
       url =
@@ -254,8 +311,8 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
         sniffed.find((item) => MEDIA_RE.test(item)) ||
         "";
     }
-    if (!url && typeof message.pageUrl === "string" && /^https?:\/\//i.test(message.pageUrl)) {
-      url = message.pageUrl;
+    if (!url && pageUrl) {
+      url = pageUrl;
     }
 
     const reply = (!url

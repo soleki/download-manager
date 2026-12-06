@@ -6,7 +6,7 @@ mod history;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -17,7 +17,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use dm_engine::{DownloadOptions, DownloadOutcome, Downloader, Progress as HttpProgress};
 use dm_mega::{MegaDownloadOptions, MegaDownloader, MegaFile};
-use dm_telegram::{TelegramDownloadOptions, TelegramDownloader, TelegramMediaFile};
+use dm_telegram::{PidCallback, TelegramDownloadOptions, TelegramDownloader, TelegramMediaFile};
 use dm_torrent::{TorrentEngine, TorrentJob};
 use history::HistoryEntry;
 use serde::{Deserialize, Serialize};
@@ -507,6 +507,833 @@ fn record_direct_download(app: &AppHandle, path: &Path, url: &str, source: &str)
     let _ = app.emit("history-updated", ());
 }
 
+/* ---------- Service-job progress (Telegram, Mega, yt-dlp) ---------- */
+
+/// Service downloaders write directly to disk instead of reporting byte-level
+/// progress. Poll the destination directory so those jobs still show a real
+/// progress bar and speed in the main window.
+fn start_service_progress(
+    app: AppHandle,
+    id: String,
+    dir: PathBuf,
+    expected: Vec<String>,
+    preallocated: bool,
+    pid: Option<Arc<AtomicU32>>,
+) {
+    tauri::async_runtime::spawn(async move {
+        let since = SystemTime::now()
+            .checked_sub(Duration::from_secs(3))
+            .unwrap_or_else(SystemTime::now);
+        let mut peak = 0u64;
+        let mut previous = 0u64;
+        let mut speed = 0.0f64;
+        let mut last_at = Instant::now();
+
+        // tdln preallocates the destination file, so the on-disk length is the
+        // total size rather than the progress. Its process write counters track
+        // the bytes it actually fetched. `completed_io` accumulates runs where
+        // one tdln process handled several files in an album.
+        let mut last_pid = 0u32;
+        let mut pid_origin: Option<u64> = None;
+        let mut completed_io = 0u64;
+        let mut pid_progress = 0u64;
+
+        loop {
+            tokio::time::sleep(Duration::from_millis(650)).await;
+
+            let state = {
+                let st = app.state::<AppState>();
+                let jobs = st.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                jobs.get(&id).map(|rec| rec.view.state.clone())
+            };
+            match state.as_deref() {
+                Some("downloading") | Some("starting") => {}
+                _ => break,
+            }
+
+            let (matched, _) = scan_service_progress(&dir, &expected, since, true);
+            let (scanned, logical) = if matched == 0 {
+                scan_service_progress(&dir, &expected, since, false)
+            } else {
+                scan_service_progress(&dir, &expected, since, true)
+            };
+
+            let mut bytes = scanned;
+            let mut have_io = false;
+            if preallocated {
+                if let Some(handle) = pid.as_ref() {
+                    let current = handle.load(Ordering::Relaxed);
+                    if current != 0 {
+                        if current != last_pid {
+                            if last_pid != 0 {
+                                completed_io = completed_io.saturating_add(pid_progress);
+                            }
+                            last_pid = current;
+                            pid_origin = None;
+                            pid_progress = 0;
+                        }
+                        if let Some(total) = process_written_bytes(current) {
+                            let origin = *pid_origin.get_or_insert(total);
+                            pid_progress = total.saturating_sub(origin);
+                            bytes = completed_io.saturating_add(pid_progress);
+                            have_io = true;
+                        }
+                    }
+                }
+                if have_io {
+                    // Bytes written can include small database updates; keep the
+                    // bar inside the file size we learned from the preallocation.
+                    if logical > 0 {
+                        bytes = bytes.min(logical);
+                    }
+                } else {
+                    // No process counter (or the child has not started yet):
+                    // fall back to the on-disk length for hosts that write
+                    // progressively instead of preallocating.
+                    bytes = scanned;
+                }
+            }
+
+            if preallocated && logical > 0 {
+                update_job(&app, &id, |rec| {
+                    if rec.view.total != logical {
+                        rec.view.total = logical;
+                    }
+                });
+            }
+
+            if bytes > previous {
+                let elapsed = last_at.elapsed().as_secs_f64().max(0.15);
+                let instant = (bytes - previous) as f64 / elapsed;
+                speed = if speed <= 0.0 {
+                    instant
+                } else {
+                    speed * 0.55 + instant * 0.45
+                };
+                previous = bytes;
+                peak = peak.max(bytes);
+                last_at = Instant::now();
+
+                update_job(&app, &id, |rec| {
+                    rec.view.downloaded = peak;
+                    rec.view.speed_bps = speed;
+                    rec.view.eta_secs = if rec.view.total > peak && speed > 1.0 {
+                        Some((rec.view.total - peak) as f64 / speed)
+                    } else {
+                        None
+                    };
+                });
+            } else if speed != 0.0 && last_at.elapsed() > Duration::from_secs(3) {
+                speed = 0.0;
+                last_at = Instant::now();
+                update_job(&app, &id, |rec| {
+                    rec.view.speed_bps = 0.0;
+                    rec.view.eta_secs = None;
+                });
+            }
+        }
+    });
+}
+
+/// Bytes written by a process so far. Used to show progress while tdln fetches
+/// media into a file it preallocated to its full size.
+#[cfg(windows)]
+fn process_written_bytes(pid: u32) -> Option<u64> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        GetProcessIoCounters, OpenProcess, IO_COUNTERS, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut counters = IO_COUNTERS::default();
+        let result = GetProcessIoCounters(handle, &mut counters);
+        let _ = CloseHandle(handle);
+        result.ok()?;
+        Some(counters.WriteTransferCount)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn process_written_bytes(pid: u32) -> Option<u64> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/io")).ok()?;
+    text.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        (key.trim() == "write_bytes").then(|| value.trim().parse().ok())?
+    })
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn process_written_bytes(_pid: u32) -> Option<u64> {
+    None
+}
+
+/// Returns `(bytes actually on disk, sum of logical file lengths)`.
+fn scan_service_progress(
+    dir: &Path,
+    expected: &[String],
+    since: SystemTime,
+    matched_only: bool,
+) -> (u64, u64) {
+    let mut actual = 0u64;
+    let mut logical = 0u64;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(path) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&path) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if !meta.is_file() {
+                continue;
+            }
+            let Ok(modified) = meta.modified() else {
+                continue;
+            };
+            if modified < since {
+                continue;
+            }
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("");
+            if name.ends_with(".dmstate") {
+                continue;
+            }
+            if matched_only && !service_name_matches(name, expected) {
+                continue;
+            }
+            let len = meta.len();
+            let allocated = allocated_file_size(&path).unwrap_or(len);
+            actual = actual.saturating_add(allocated.min(len));
+            logical = logical.saturating_add(len);
+        }
+    }
+    (actual, logical)
+}
+
+#[cfg(windows)]
+fn allocated_file_size(path: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::GetCompressedFileSizeW;
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut high = 0u32;
+    let low = unsafe { GetCompressedFileSizeW(PCWSTR(wide.as_ptr()), Some(&mut high)) };
+    if low == u32::MAX && std::io::Error::last_os_error().raw_os_error() != Some(0) {
+        return None;
+    }
+    Some(((high as u64) << 32) | low as u64)
+}
+
+#[cfg(unix)]
+fn allocated_file_size(path: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path)
+        .ok()
+        .map(|meta| meta.blocks().saturating_mul(512))
+}
+
+#[cfg(not(any(windows, unix)))]
+fn allocated_file_size(path: &Path) -> Option<u64> {
+    std::fs::metadata(path).ok().map(|meta| meta.len())
+}
+
+fn service_name_matches(name: &str, expected: &[String]) -> bool {
+    if expected.is_empty() {
+        return true;
+    }
+    let lower = name.to_ascii_lowercase();
+    expected.iter().any(|value| {
+        let value = value.to_ascii_lowercase();
+        !value.is_empty() && (lower.contains(&value) || lower.ends_with(&value))
+    })
+}
+
+/* ---------- yt-dlp (YouTube, Facebook, Instagram, ...) ---------- */
+
+/// True when a URL is a video page that should be resolved by yt-dlp instead
+/// of being downloaded as a normal HTTP file.
+fn is_video_page_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    if lower.ends_with(".m3u8") || lower.ends_with(".mpd") {
+        return false;
+    }
+    // Never route a direct media file through yt-dlp; the HTTP engine can
+    // download it with multiple connections and real progress.
+    let direct_media = tauri::Url::parse(url)
+        .ok()
+        .and_then(|parsed| dm_engine::util::filename_from_url(&parsed))
+        .and_then(|name| {
+            Path::new(&name)
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .map(|ext| ext.to_ascii_lowercase())
+        })
+        .map(|ext| {
+            matches!(
+                ext.as_str(),
+                "mp4"
+                    | "m4v"
+                    | "webm"
+                    | "mkv"
+                    | "mov"
+                    | "avi"
+                    | "flv"
+                    | "ts"
+                    | "mp3"
+                    | "m4a"
+                    | "aac"
+                    | "flac"
+                    | "wav"
+                    | "ogg"
+                    | "opus"
+            )
+        })
+        .unwrap_or(false);
+    if direct_media {
+        return false;
+    }
+
+    let Ok(parsed) = tauri::Url::parse(url) else {
+        return false;
+    };
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    let path = parsed.path().to_ascii_lowercase();
+
+    if host_matches(&host, "youtube.com")
+        || host_matches(&host, "youtu.be")
+        || host_matches(&host, "youtube-nocookie.com")
+    {
+        return true;
+    }
+    if host_matches(&host, "fb.watch") || host_matches(&host, "fb.com") {
+        return true;
+    }
+    if host_matches(&host, "facebook.com") {
+        return path.contains("/videos/")
+            || path.contains("/video/")
+            || path.contains("/reel/")
+            || path.contains("/watch")
+            || path.contains("/share/")
+            || parsed.query().map(|q| q.contains("v=")).unwrap_or(false);
+    }
+    if host_matches(&host, "instagram.com") {
+        return path.contains("/reel/")
+            || path.starts_with("/reel")
+            || path.contains("/tv/")
+            || path.contains("/p/");
+    }
+    false
+}
+
+fn hide_console(cmd: &mut TokioCommand) {
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cmd;
+    }
+}
+
+fn yt_dlp_candidates(app: &AppHandle) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(value) = std::env::var_os("DM_YTDLP") {
+        candidates.push(PathBuf::from(value));
+    }
+    let exe_name = if cfg!(windows) {
+        "yt-dlp.exe"
+    } else {
+        "yt-dlp"
+    };
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join(exe_name));
+            candidates.push(dir.join("yt-dlp"));
+            // Development builds: binary lives in target/release, payload in
+            // target/release/resources.
+            candidates.push(dir.join("resources").join(exe_name));
+        }
+    }
+    if let Ok(dir) = app.path().app_data_dir() {
+        candidates.push(dir.join("bin").join(exe_name));
+    }
+    candidates
+}
+
+async fn ensure_yt_dlp(app: &AppHandle) -> Result<PathBuf, String> {
+    for path in yt_dlp_candidates(app) {
+        if path.is_file() {
+            return Ok(path);
+        }
+    }
+
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("Cannot resolve the app data folder: {e}"))?
+        .join("bin");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
+
+    let exe_name = if cfg!(windows) {
+        "yt-dlp.exe"
+    } else {
+        "yt-dlp"
+    };
+    let dest = dir.join(exe_name);
+    if dest.is_file() {
+        return Ok(dest);
+    }
+
+    let asset = if cfg!(target_os = "windows") {
+        "yt-dlp.exe"
+    } else if cfg!(target_os = "macos") {
+        "yt-dlp_macos"
+    } else if cfg!(target_arch = "aarch64") {
+        "yt-dlp_linux_aarch64"
+    } else {
+        "yt-dlp_linux"
+    };
+    let url = format!("https://github.com/yt-dlp/yt-dlp/releases/latest/download/{asset}");
+    let client = reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .build()
+        .map_err(|e| e.to_string())?;
+    let response = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("Could not download yt-dlp: {e}"))?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "Could not download yt-dlp (HTTP {})",
+            response.status()
+        ));
+    }
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|e| format!("Could not read the yt-dlp download: {e}"))?;
+    if bytes.len() < 1_000_000 {
+        return Err("The yt-dlp download was unexpectedly small".into());
+    }
+
+    let part = dir.join(format!("{exe_name}.part"));
+    tokio::fs::write(&part, &bytes)
+        .await
+        .map_err(|e| format!("Cannot write {}: {e}", part.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o755));
+    }
+    let _ = tokio::fs::remove_file(&dest).await;
+    tokio::fs::rename(&part, &dest)
+        .await
+        .map_err(|e| format!("Cannot install yt-dlp: {e}"))?;
+    Ok(dest)
+}
+
+async fn ffmpeg_available(app: &AppHandle) -> bool {
+    let exe_name = if cfg!(windows) {
+        "ffmpeg.exe"
+    } else {
+        "ffmpeg"
+    };
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            if dir.join(exe_name).is_file() {
+                return true;
+            }
+        }
+    }
+    let _ = app;
+    let mut cmd = TokioCommand::new("ffmpeg");
+    hide_console(&mut cmd);
+    cmd.arg("-version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+#[derive(Debug, Deserialize)]
+struct YtDlpFormat {
+    #[serde(default)]
+    filesize: Option<u64>,
+    #[serde(default)]
+    filesize_approx: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct YtDlpInfo {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    filesize: Option<u64>,
+    #[serde(default)]
+    filesize_approx: Option<u64>,
+    #[serde(default)]
+    requested_formats: Option<Vec<YtDlpFormat>>,
+    #[serde(default)]
+    requested_downloads: Option<Vec<YtDlpFormat>>,
+}
+
+fn yt_dlp_total(info: &YtDlpInfo) -> u64 {
+    let mut total = 0u64;
+    if let Some(formats) = info
+        .requested_formats
+        .as_ref()
+        .or(info.requested_downloads.as_ref())
+    {
+        for format in formats {
+            if let Some(size) = format.filesize.or(format.filesize_approx) {
+                total = total.saturating_add(size);
+            }
+        }
+    }
+    if total == 0 {
+        info.filesize.or(info.filesize_approx).unwrap_or(0)
+    } else {
+        total
+    }
+}
+
+fn yt_dlp_selector(ffmpeg: bool) -> &'static str {
+    if ffmpeg {
+        "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b"
+    } else {
+        "b[ext=mp4]/b[ext=webm]/b"
+    }
+}
+
+async fn yt_dlp_info(binary: &Path, url: &str, selector: &str) -> Result<YtDlpInfo, String> {
+    let mut cmd = TokioCommand::new(binary);
+    hide_console(&mut cmd);
+    cmd.args([
+        "--no-warnings",
+        "--no-playlist",
+        "--no-color",
+        "-f",
+        selector,
+        "-J",
+        url,
+    ]);
+    let output = tokio::time::timeout(Duration::from_secs(120), cmd.output())
+        .await
+        .map_err(|_| "Timed out while reading the video information".to_string())?
+        .map_err(|e| format!("Could not run yt-dlp: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(clean_tool_error(&stderr));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    serde_json::from_str(stdout.trim()).map_err(|e| format!("Unexpected yt-dlp output: {e}"))
+}
+
+fn clean_tool_error(text: &str) -> String {
+    let trimmed = text.trim();
+    let line = trimmed
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or(trimmed);
+    line.trim_start_matches("ERROR: ").trim().to_string()
+}
+
+/// Extract the stream size from a yt-dlp progress line such as
+/// `[download]  45.2% of  2.24MiB at  1.20MiB/s ETA 00:01`.
+fn parse_yt_dlp_total_size(line: &str) -> Option<u64> {
+    let text = line.trim();
+    let rest = text.strip_prefix("[download]")?.trim();
+    let (_, rest) = rest.split_once('%')?;
+    let rest = rest.trim().strip_prefix("of")?.trim();
+    let rest = rest.strip_prefix('~').unwrap_or(rest).trim();
+    let mut parts = rest.split_whitespace();
+    let token = parts.next()?;
+    let split = token
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(token.len());
+    let value: f64 = token[..split].parse().ok()?;
+    let mut unit = token[split..].to_ascii_lowercase();
+    if unit.is_empty() {
+        unit = parts.next()?.to_ascii_lowercase();
+    }
+    let factor = match unit.as_str() {
+        "b" | "bytes" => 1.0,
+        "kib" | "kb" => 1024.0,
+        "mib" | "mb" => 1024.0 * 1024.0,
+        "gib" | "gb" => 1024.0 * 1024.0 * 1024.0,
+        "tib" | "tb" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        _ => return None,
+    };
+    Some((value * factor) as u64)
+}
+
+fn find_yt_dlp_output(dir: &Path, marker: Option<&str>, since: SystemTime) -> Option<PathBuf> {
+    let mut best: Option<(SystemTime, PathBuf)> = None;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(path) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&path) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if !meta.is_file() {
+                continue;
+            }
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if name.ends_with(".part")
+                || name.ends_with(".ytdl")
+                || name.ends_with(".temp")
+                || name.ends_with(".frag")
+                || name.ends_with(".dmstate")
+            {
+                continue;
+            }
+            if let Some(marker) = marker {
+                if !name.contains(&marker.to_ascii_lowercase()) {
+                    continue;
+                }
+            }
+            let Ok(modified) = meta.modified() else {
+                continue;
+            };
+            if modified < since {
+                continue;
+            }
+            if best
+                .as_ref()
+                .map(|(when, _)| modified >= *when)
+                .unwrap_or(true)
+            {
+                best = Some((modified, path));
+            }
+        }
+    }
+    best.map(|(_, path)| path)
+}
+
+fn job_state(app: &AppHandle, id: &str) -> Option<String> {
+    let st = app.state::<AppState>();
+    let jobs = st.jobs.lock().unwrap_or_else(|e| e.into_inner());
+    jobs.get(id).map(|rec| rec.view.state.clone())
+}
+
+async fn spawn_yt_dlp(
+    app: AppHandle,
+    id: String,
+    url: String,
+    dest: PathBuf,
+    filename: Option<String>,
+) -> Result<(), String> {
+    let binary = ensure_yt_dlp(&app)
+        .await
+        .map_err(|e| format!("Could not prepare the video downloader: {e}"))?;
+    let ffmpeg = ffmpeg_available(&app).await;
+    let selector = yt_dlp_selector(ffmpeg);
+    let started = SystemTime::now();
+
+    let cancel = {
+        let st = app.state::<AppState>();
+        let jobs = st.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        jobs.get(&id).and_then(|rec| rec.cancel.clone())
+    }
+    .unwrap_or_default();
+
+    // Metadata lookup can take several seconds on Facebook/Instagram. Mark the
+    // job as active first so the UI shows work in flight instead of "starting".
+    update_job(&app, &id, |rec| {
+        rec.view.state = "downloading".into();
+        rec.view.error = None;
+    });
+
+    let info = match yt_dlp_info(&binary, &url, selector).await {
+        Ok(info) => Some(info),
+        Err(error) => {
+            // Metadata can fail on sites that only resolve during the actual
+            // download. Keep going; the download step reports the real error.
+            eprintln!("yt-dlp info: {error}");
+            None
+        }
+    };
+
+    let marker = info.as_ref().and_then(|info| info.id.clone());
+    let title = info
+        .as_ref()
+        .and_then(|info| info.title.clone())
+        .filter(|title| !title.trim().is_empty())
+        .or_else(|| {
+            filename.as_deref().map(|name| {
+                Path::new(name)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(name)
+                    .to_string()
+            })
+        })
+        .unwrap_or_else(|| display_name(&url));
+    let total = info.as_ref().map(yt_dlp_total).unwrap_or(0);
+
+    update_job(&app, &id, |rec| {
+        rec.view.state = "downloading".into();
+        rec.view.name = title.clone();
+        if total > 0 {
+            rec.view.total = total;
+        }
+        rec.view.error = None;
+    });
+
+    let expected = marker
+        .as_ref()
+        .map(|marker| vec![format!("[{marker}]")])
+        .unwrap_or_default();
+    start_service_progress(app.clone(), id.clone(), dest.clone(), expected, false, None);
+
+    let mut cmd = TokioCommand::new(&binary);
+    hide_console(&mut cmd);
+    cmd.arg("--no-warnings")
+        .arg("--no-playlist")
+        .arg("--no-color")
+        .arg("--newline")
+        .arg("--retries")
+        .arg("3")
+        .arg("--concurrent-fragments")
+        .arg("4")
+        .arg("-f")
+        .arg(selector);
+    if ffmpeg {
+        cmd.arg("--merge-output-format").arg("mp4");
+    }
+    cmd.arg("-P")
+        .arg(&dest)
+        .arg("-o")
+        .arg("%(title).150B [%(id)s].%(ext)s")
+        .arg(&url)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Could not start yt-dlp: {e}"))?;
+    let stdout = child.stdout.take().ok_or("yt-dlp stdout was unavailable")?;
+    let mut stderr = child.stderr.take().ok_or("yt-dlp stderr was unavailable")?;
+    let stdout_app = app.clone();
+    let stdout_id = id.clone();
+    let stdout_task = tokio::spawn(async move {
+        use tokio::io::AsyncBufReadExt;
+
+        let mut reader = tokio::io::BufReader::new(stdout);
+        let mut buf = String::new();
+        let mut line: Vec<u8> = Vec::new();
+        loop {
+            line.clear();
+            // Read raw bytes: media titles are not guaranteed to be valid
+            // UTF-8. Dropping the pipe on a decode error makes yt-dlp itself
+            // fail with `OSError: [Errno 22]` when it next writes progress.
+            match reader.read_until(b'\n', &mut line).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let text = String::from_utf8_lossy(&line);
+                    // Some sites (Facebook reels, Instagram) do not expose a
+                    // size during metadata lookup. yt-dlp still reports the
+                    // stream size in its progress lines, so fill the total in
+                    // as soon as one arrives and the bar can move.
+                    if let Some(total) = parse_yt_dlp_total_size(&text) {
+                        update_job(&stdout_app, &stdout_id, |rec| {
+                            if rec.view.total == 0 {
+                                rec.view.total = total;
+                            }
+                        });
+                    }
+                    buf.push_str(&text);
+                }
+            }
+        }
+        buf
+    });
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = String::new();
+        let _ = stderr.read_to_string(&mut buf).await;
+        buf
+    });
+
+    let status = tokio::select! {
+        result = child.wait() => result.map_err(|e| format!("yt-dlp failed: {e}"))?,
+        _ = cancel.cancelled() => {
+            let _ = child.kill().await;
+            let _ = stdout_task.await;
+            let _ = stderr_task.await;
+            return Ok(());
+        }
+    };
+    let _stdout = stdout_task.await.unwrap_or_default();
+    let stderr = stderr_task.await.unwrap_or_default();
+
+    if !status.success() {
+        if matches!(job_state(&app, &id).as_deref(), Some("paused") | None) {
+            return Ok(());
+        }
+        let error = clean_tool_error(&stderr);
+        fail_service_job(
+            &app,
+            &id,
+            if error.is_empty() {
+                "The video download failed"
+            } else {
+                &error
+            },
+        );
+        return Ok(());
+    }
+
+    // yt-dlp exits successfully without writing anything when the target file
+    // already exists ("has already been downloaded"). Accept that existing file
+    // instead of reporting a failure.
+    let Some(path) = find_yt_dlp_output(&dest, marker.as_deref(), started).or_else(|| {
+        marker
+            .as_deref()
+            .and_then(|marker| find_yt_dlp_output(&dest, Some(marker), UNIX_EPOCH))
+    }) else {
+        fail_service_job(&app, &id, "yt-dlp finished but no video file was found");
+        return Ok(());
+    };
+
+    record_direct_download(&app, &path, &url, "video");
+    complete_service_job(&app, &id, &[path]);
+    Ok(())
+}
+
 fn is_torrent(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
     lower.starts_with("magnet:")
@@ -600,6 +1427,12 @@ async fn start_download(
     };
     let torrent = is_torrent(&url);
     let is_telegram_url = is_telegram && !torrent;
+    let is_video = !torrent && !is_telegram_url && is_video_page_url(&url);
+    let video_cancel = is_video.then(CancellationToken::new);
+    let video_dest = dest_dir
+        .clone()
+        .unwrap_or_else(|| current_download_dir(app));
+    let requested_filename = filename.clone();
 
     let record = JobRecord {
         view: JobView {
@@ -610,6 +1443,8 @@ async fn start_download(
                 "torrent"
             } else if is_telegram_url {
                 "telegram"
+            } else if is_video {
+                "video"
             } else {
                 "http"
             }
@@ -628,7 +1463,7 @@ async fn start_download(
         source: source.to_string(),
         dest_dir,
         category: category.and_then(|value| normalize_category(&value)),
-        cancel: None,
+        cancel: video_cancel,
         torrent: None,
     };
 
@@ -664,6 +1499,28 @@ async fn start_download(
                 update_job(&bg_app, &bg_id, |rec| {
                     rec.view.state = "error".into();
                     rec.view.error = Some(err);
+                });
+            }
+        });
+    } else if is_video {
+        let bg_app = app.clone();
+        let bg_id = id.clone();
+        let bg_url = url.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Err(err) = spawn_yt_dlp(
+                bg_app.clone(),
+                bg_id.clone(),
+                bg_url,
+                video_dest,
+                requested_filename,
+            )
+            .await
+            {
+                update_job(&bg_app, &bg_id, |rec| {
+                    rec.view.state = "error".into();
+                    rec.view.error = Some(err);
+                    rec.view.speed_bps = 0.0;
+                    rec.view.eta_secs = None;
                 });
             }
         });
@@ -960,12 +1817,29 @@ async fn spawn_telegram_download(app: AppHandle, id: String, url: String) -> Res
         return Err("No media found in Telegram message".into());
     }
 
+    let expected: Vec<String> = media_files
+        .iter()
+        .map(|file| file.file_name.clone())
+        .collect();
+    let pid_handle = Arc::new(AtomicU32::new(0));
+    start_service_progress(
+        app.clone(),
+        id.clone(),
+        dest_dir.clone(),
+        expected,
+        true,
+        Some(pid_handle.clone()),
+    );
+
     // Create download options
     let options = TelegramDownloadOptions {
         output_dir: dest_dir,
         selected_files: vec![], // Will download all
         max_concurrent: 4,
     };
+    let on_spawn: PidCallback = Arc::new(move |pid| {
+        pid_handle.store(pid, Ordering::Relaxed);
+    });
 
     // Download files
     let downloaded = downloader
@@ -978,6 +1852,7 @@ async fn spawn_telegram_download(app: AppHandle, id: String, url: String) -> Res
                 })
                 .collect(),
             options,
+            Some(on_spawn),
         )
         .await
         .map_err(|e| e.to_string())?;
@@ -1061,7 +1936,7 @@ async fn pause_job(app: AppHandle, id: String) -> Result<(), String> {
 
 #[tauri::command]
 async fn resume_job(app: AppHandle, id: String) -> Result<(), String> {
-    let (url, torrent, kind) = {
+    let (url, torrent, kind, dest_dir, filename) = {
         let st = app.state::<AppState>();
         let jobs = st.jobs.lock().unwrap_or_else(|e| e.into_inner());
         let rec = jobs.get(&id).ok_or("no such job")?;
@@ -1069,6 +1944,8 @@ async fn resume_job(app: AppHandle, id: String) -> Result<(), String> {
             rec.view.url.clone(),
             rec.torrent.clone(),
             rec.view.kind.clone(),
+            rec.dest_dir.clone(),
+            rec.filename.clone(),
         )
     };
 
@@ -1080,6 +1957,29 @@ async fn resume_job(app: AppHandle, id: String) -> Result<(), String> {
         });
     } else if kind == "http" {
         spawn_http(app.clone(), id, url);
+    } else if kind == "video" {
+        let cancel = CancellationToken::new();
+        update_job(&app, &id, |rec| {
+            rec.view.state = "downloading".into();
+            rec.view.error = None;
+            rec.view.speed_bps = 0.0;
+            rec.view.eta_secs = None;
+            rec.cancel = Some(cancel.clone());
+        });
+        let dest = dest_dir.unwrap_or_else(|| current_download_dir(&app));
+        let bg_app = app.clone();
+        let bg_id = id.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Err(err) = spawn_yt_dlp(bg_app.clone(), bg_id.clone(), url, dest, filename).await
+            {
+                update_job(&bg_app, &bg_id, |rec| {
+                    if rec.view.state == "downloading" {
+                        rec.view.state = "error".into();
+                        rec.view.error = Some(err);
+                    }
+                });
+            }
+        });
     }
     Ok(())
 }
@@ -1492,6 +2392,11 @@ fn handle_browser_download(app: &AppHandle, event: DownloadEvent<'_>) -> bool {
             if !matches!(url.scheme(), "http" | "https") {
                 return true;
             }
+            let url_str = url.to_string();
+            // Ad pages fire fake downloads; never turn them into prompts.
+            if adblock::is_blocked(&url_str) {
+                return false;
+            }
             let suggested = destination
                 .file_name()
                 .and_then(|name| name.to_str())
@@ -1505,7 +2410,6 @@ fn handle_browser_download(app: &AppHandle, event: DownloadEvent<'_>) -> bool {
                         .unwrap_or(true)
                 });
             let app = app.clone();
-            let url_str = url.to_string();
             let download_dir = current_download_dir(&app).to_string_lossy().into_owned();
             tauri::async_runtime::spawn(async move {
                 if is_telegram_link(&url_str) {
@@ -2004,8 +2908,23 @@ async fn enqueue_pending(
     {
         return Err("Only http(s) URLs and magnet links are supported".into());
     }
+    if lower.starts_with("http") && adblock::is_blocked(&url) {
+        return Err("Blocked by the ad and tracker filter".into());
+    }
 
     let resolved_url = url.clone();
+
+    // Ad pages often fire several Download requests in quick succession. Do
+    // not queue the same URL more than once; focus the existing prompt instead.
+    {
+        let st = app.state::<AppState>();
+        let queue = st.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if queue.iter().any(|item| item.url == resolved_url) {
+            drop(queue);
+            show_prompt(app);
+            return pending_view(app).ok_or_else(|| "Could not queue the download".to_string());
+        }
+    }
 
     let filename = filename
         .as_deref()
@@ -2428,6 +3347,17 @@ async fn download_telegram_files(
         total,
     );
 
+    let expected: Vec<String> = selected.iter().map(|file| file.file_name.clone()).collect();
+    let pid_handle = Arc::new(AtomicU32::new(0));
+    start_service_progress(
+        app.clone(),
+        job_id.clone(),
+        dest.clone(),
+        expected,
+        true,
+        Some(pid_handle.clone()),
+    );
+
     // Clear the request so a picker opened later does not replay this batch.
     {
         let st = app.state::<AppState>();
@@ -2443,6 +3373,9 @@ async fn download_telegram_files(
     let bg_app = app.clone();
     let bg_id = job_id.clone();
     tauri::async_runtime::spawn(async move {
+        let on_spawn: PidCallback = Arc::new(move |pid| {
+            pid_handle.store(pid, Ordering::Relaxed);
+        });
         let result = async {
             let downloader = downloader_cell
                 .get_or_try_init(|| async {
@@ -2456,7 +3389,7 @@ async fn download_telegram_files(
                 max_concurrent: 4,
             };
             downloader
-                .download_files(selected, options)
+                .download_files(selected, options, Some(on_spawn))
                 .await
                 .map_err(|e| e.to_string())
         }
@@ -2968,6 +3901,16 @@ async fn download_mega_files(
 
     let job_id = register_service_job(&app, origin.clone(), name, "mega", "mega", &dest, total);
 
+    let expected: Vec<String> = selected.iter().map(|file| file.name.clone()).collect();
+    start_service_progress(
+        app.clone(),
+        job_id.clone(),
+        dest.clone(),
+        expected,
+        false,
+        None,
+    );
+
     {
         let st = app.state::<AppState>();
         *st.pending_mega_picker
@@ -3238,6 +4181,26 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_yt_dlp_progress_size() {
+        assert_eq!(
+            parse_yt_dlp_total_size("[download]  45.2% of  2.24MiB at  1.20MiB/s ETA 00:01"),
+            Some(2_348_810)
+        );
+        assert_eq!(
+            parse_yt_dlp_total_size("[download]   0.0% of ~ 2.24MiB at  Unknown B/s ETA Unknown"),
+            Some(2_348_810)
+        );
+        assert_eq!(
+            parse_yt_dlp_total_size("[download] 10.0% of 1.00GiB at 2.00MiB/s ETA 00:14"),
+            Some(1_073_741_824)
+        );
+        assert_eq!(
+            parse_yt_dlp_total_size("[download] Destination: clip.mp4"),
+            None
+        );
+    }
 
     #[test]
     fn detects_telegram_post_links() {

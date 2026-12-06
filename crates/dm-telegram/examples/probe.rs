@@ -36,7 +36,7 @@ async fn main() {
                     selected_files: files.iter().map(|file| file.id).collect(),
                     max_concurrent: 1,
                 };
-                match downloader.download_files(files, options).await {
+                match downloader.download_files(files, options, None).await {
                     Ok(paths) => {
                         for file in paths {
                             println!(

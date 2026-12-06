@@ -1148,6 +1148,7 @@ dependencies = [
  "dm-mega",
  "dm-telegram",
  "dm-torrent",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "tauri",

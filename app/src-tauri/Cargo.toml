@@ -15,6 +15,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
+reqwest = { workspace = true }
 axum = "0.8"
 tower-http = { version = "0.6", features = ["cors"] }
 tauri-plugin-dialog = "2"
@@ -25,7 +26,7 @@ dm-mega = { path = "../../crates/dm-mega" }
 
 [target.'cfg(windows)'.dependencies]
 webview2-com = "0.39"
-windows = { version = "0.62", features = ["Win32_System_Com"] }
+windows = { version = "0.62", features = ["Win32_System_Com", "Win32_Storage_FileSystem", "Win32_Foundation", "Win32_System_Threading"] }
 
 [features]
 custom-protocol = ["tauri/custom-protocol"]

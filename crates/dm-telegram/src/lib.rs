@@ -39,6 +39,9 @@ pub enum TelegramError {
 
 pub type Result<T> = std::result::Result<T, TelegramError>;
 
+/// Called with the pid of every `tdln` child process that is spawned.
+pub type PidCallback = Arc<dyn Fn(u32) + Send + Sync>;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TelegramMediaFile {
     pub id: i64,
@@ -343,22 +346,40 @@ impl TelegramDownloader {
         }
     }
 
-    async fn run_download(&self, url: &str, output_dir: &str) -> Result<std::process::Output> {
+    async fn run_download(
+        &self,
+        url: &str,
+        output_dir: &str,
+        on_spawn: Option<&PidCallback>,
+    ) -> Result<std::process::Output> {
         const MAX_ATTEMPTS: u32 = 3;
         let mut attempt = 0;
         loop {
             attempt += 1;
             let mut cmd = self.command();
             self.apply_namespace(&mut cmd).await;
-            let output = cmd
+            let child = cmd
                 .args(["download", "--dir", output_dir, "--json", "--overwrite"])
                 .arg("--url")
                 .arg(url)
-                .output()
-                .await
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
                 .map_err(|e| {
                     TelegramError::ExecutionFailed(format!("Failed to run tdln download: {e}"))
                 })?;
+            // tdln preallocates the destination file, so file size alone cannot
+            // show progress. The caller samples the process write counters
+            // instead, which needs the pid as soon as the child exists.
+            if let Some(callback) = on_spawn {
+                if let Some(pid) = child.id() {
+                    callback(pid);
+                }
+            }
+            let output = child.wait_with_output().await.map_err(|e| {
+                TelegramError::ExecutionFailed(format!("Failed to run tdln download: {e}"))
+            })?;
 
             if output.status.success() || attempt >= MAX_ATTEMPTS {
                 return Ok(output);
@@ -499,6 +520,7 @@ impl TelegramDownloader {
         &self,
         files: Vec<TelegramMediaFile>,
         options: TelegramDownloadOptions,
+        on_spawn: Option<PidCallback>,
     ) -> Result<Vec<TelegramMediaFile>> {
         std::fs::create_dir_all(&options.output_dir)?;
         let output_dir = options.output_dir.to_string_lossy().into_owned();
@@ -516,7 +538,9 @@ impl TelegramDownloader {
                 continue;
             }
 
-            let output = self.run_download(&url, &output_dir).await?;
+            let output = self
+                .run_download(&url, &output_dir, on_spawn.as_ref())
+                .await?;
 
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);

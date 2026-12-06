@@ -335,6 +335,39 @@ impl Downloader {
         let cancel = cancel.unwrap_or_default();
         let info = probe::probe(&self.client, url).await?;
 
+        // A page URL (or an expired direct link) often returns HTTP 200 with an
+        // HTML body. Saving that as the "download" is never what the user
+        // wanted, so fail loudly instead of storing a broken file.
+        let html_response = info
+            .content_type
+            .as_deref()
+            .map(|value| {
+                let value = value.to_ascii_lowercase();
+                value.starts_with("text/html") || value.starts_with("application/xhtml")
+            })
+            .unwrap_or(false);
+        if html_response {
+            let lower_path = info.url.path().to_ascii_lowercase();
+            let explicit_html = lower_path.ends_with(".html")
+                || lower_path.ends_with(".htm")
+                || lower_path.ends_with(".xhtml")
+                || opts
+                    .filename
+                    .as_deref()
+                    .map(|name| {
+                        let name = name.to_ascii_lowercase();
+                        name.ends_with(".html")
+                            || name.ends_with(".htm")
+                            || name.ends_with(".xhtml")
+                    })
+                    .unwrap_or(false);
+            if !explicit_html {
+                return Err(Error::Other(
+                    "The server returned a web page (HTML), not a downloadable file".into(),
+                ));
+            }
+        }
+
         let ranges = info.ranges && info.total.is_some();
         let total = info.total.unwrap_or(0);
 
