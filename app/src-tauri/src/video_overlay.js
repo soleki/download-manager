@@ -17,13 +17,55 @@
   var videos = [];
   var resetTimer = null;
 
-  var ICON_DOWNLOAD =
-    '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v11"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg>';
-  var ICON_CHECK =
-    '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="m5 13 4 4L19 7"/></svg>';
+  var SVG_NS = "http://www.w3.org/2000/svg";
+  var BUTTON_CSS =
+    "button{position:fixed;display:none;align-items:center;justify-content:center;" +
+    "width:38px;height:38px;padding:0;border-radius:10px;border:1px solid rgba(255,255,255,.28);" +
+    "background:rgba(15,23,42,.82);color:#fff;cursor:pointer;pointer-events:auto;" +
+    "box-shadow:0 8px 24px rgba(0,0,0,.38);backdrop-filter:blur(8px);" +
+    "transition:background .15s,transform .15s;font:600 12px/1 system-ui,sans-serif;}" +
+    "button:hover{background:#2563eb;transform:translateY(-1px);}" +
+    "button:disabled{cursor:default;opacity:.9;}";
+
+  // Build icons with DOM calls instead of innerHTML: YouTube (and other sites
+  // with Trusted Types enforcement) throw on innerHTML assignments.
+  function iconData(kind) {
+    if (kind === "check") {
+      return { width: "2.5", paths: ["m5 13 4 4L19 7"] };
+    }
+    return {
+      width: "2",
+      paths: ["M12 3v11", "m7 10 5 5 5-5", "M5 21h14"],
+    };
+  }
+
+  function iconNode(kind) {
+    var data = iconData(kind);
+    var svg = document.createElementNS(SVG_NS, "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("width", "20");
+    svg.setAttribute("height", "20");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", data.width);
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    for (var i = 0; i < data.paths.length; i += 1) {
+      var path = document.createElementNS(SVG_NS, "path");
+      path.setAttribute("d", data.paths[i]);
+      svg.appendChild(path);
+    }
+    return svg;
+  }
+
+  function setIcon(kind) {
+    if (!button) return;
+    while (button.firstChild) button.removeChild(button.firstChild);
+    button.appendChild(iconNode(kind));
+  }
 
   function buildUi() {
-    if (host && host.isConnected) return;
+    if (host && host.isConnected && button) return;
     host = document.createElement("div");
     host.id = HOST_ID;
     host.style.cssText =
@@ -32,20 +74,23 @@
     if (!parent) return;
     parent.appendChild(host);
 
-    var shadow = host.attachShadow({ mode: "open" });
-    shadow.innerHTML =
-      "<style>" +
-      "button{position:fixed;display:none;align-items:center;justify-content:center;" +
-      "width:38px;height:38px;padding:0;border-radius:10px;border:1px solid rgba(255,255,255,.28);" +
-      "background:rgba(15,23,42,.82);color:#fff;cursor:pointer;pointer-events:auto;" +
-      "box-shadow:0 8px 24px rgba(0,0,0,.38);backdrop-filter:blur(8px);" +
-      "transition:background .15s,transform .15s;font:600 12px/1 system-ui,sans-serif;}" +
-      "button:hover{background:#2563eb;transform:translateY(-1px);}" +
-      "button:disabled{cursor:default;opacity:.9;}" +
-      "</style><button type=\"button\" title=\"Download with Download Manager\" aria-label=\"Download with Download Manager\">" +
-      ICON_DOWNLOAD +
-      "</button>";
-    button = shadow.querySelector("button");
+    var shadow = host.shadowRoot || host.attachShadow({ mode: "open" });
+    try {
+      var sheet = new CSSStyleSheet();
+      sheet.replaceSync(BUTTON_CSS);
+      shadow.adoptedStyleSheets = [sheet];
+    } catch (error) {
+      // Constructed stylesheets are unavailable on very old engines.
+      var style = document.createElement("style");
+      style.textContent = BUTTON_CSS;
+      shadow.appendChild(style);
+    }
+    button = document.createElement("button");
+    button.type = "button";
+    button.title = "Download with Download Manager";
+    button.setAttribute("aria-label", "Download with Download Manager");
+    setIcon("download");
+    shadow.appendChild(button);
     button.addEventListener("click", onClick, true);
     button.addEventListener("pointerenter", function () {
       buttonHover = true;
@@ -123,12 +168,12 @@
     if (resetTimer) clearTimeout(resetTimer);
 
     sendToApp(url).then(function (ok) {
-      button.innerHTML = ok ? ICON_CHECK : ICON_DOWNLOAD;
+      setIcon(ok ? "check" : "download");
       button.title = ok
         ? "Sent to Download Manager"
         : "Could not reach Download Manager";
       resetTimer = setTimeout(function () {
-        button.innerHTML = ICON_DOWNLOAD;
+        setIcon("download");
         button.title = "Download with Download Manager";
         button.disabled = false;
       }, 1400);
