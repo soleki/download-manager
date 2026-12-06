@@ -15,6 +15,8 @@ const els = {
   openFolder: document.getElementById("open-folder"),
   bridgeDot: document.getElementById("bridge-dot"),
   bridgeLabel: document.getElementById("bridge-label"),
+  updateBtn: document.getElementById("update-btn"),
+  updateLabel: document.getElementById("update-label"),
   views: document.getElementById("views"),
   tabs: document.getElementById("tabs"),
   categoryTabs: document.getElementById("category-tabs"),
@@ -68,6 +70,7 @@ let historyFilter = "all";
 let downloadDir = "";
 let bridgePort = 6801;
 let toastTimer = null;
+let updateUrl = "";
 
 const UNITS = ["B", "KB", "MB", "GB", "TB"];
 const STATE_LABELS = {
@@ -1213,11 +1216,43 @@ async function handleTelegramLoginEvent(event) {
   }
 }
 
+async function openUpdate() {
+  if (!updateUrl) return;
+  try {
+    await invoke("open_external_url", { url: updateUrl });
+  } catch (err) {
+    toast(errorText(err), "bad");
+  }
+}
+
+async function refreshUpdate() {
+  try {
+    const info = await invoke("check_for_update");
+    if (!info || !info.available || !info.url) {
+      els.updateBtn.hidden = true;
+      updateUrl = "";
+      return;
+    }
+    updateUrl = info.url;
+    els.updateLabel.textContent = info.latest ? `Update ${info.latest}` : "Update";
+    els.updateBtn.title = info.latest
+      ? `Download Manager ${info.latest} is available — click to open the release page`
+      : "A newer version is available — click to open the release page";
+    els.updateBtn.hidden = false;
+  } catch {
+    els.updateBtn.hidden = true;
+  }
+}
+
+els.updateBtn.addEventListener("click", openUpdate);
+
 (async function init() {
   try {
     const settings = await invoke("get_settings");
     applySettings(settings);
     els.bridgeDot.className = "dot ok";
+    refreshUpdate();
+    setInterval(refreshUpdate, 6 * 60 * 60 * 1000);
 
     const initial = await invoke("list_jobs");
     for (const job of initial) jobs.set(job.id, job);

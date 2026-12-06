@@ -31,6 +31,39 @@ or Telegram Desktop import), hidden `tdln` console windows, a bookmark bar in
 the embedded browser, substantially expanded Brave-style cosmetic and network
 ad blocking, and rebuilt Chromium/Firefox extension packages.
 
+**Milestone 7 — IDM-style download flow: done.** One-click downloads that start
+immediately with live progress, an IDM-style quality picker for video pages
+(every resolution plus MP3, with file sizes), duplicate-name warnings that save
+as `name (1).ext`, cancel-and-delete for partial files, YouTube search-box focus
+fixes in the embedded browser, and an in-app GitHub release update check.
+
+## Install
+
+Download the newest files from
+[**github.com/soleki/download-manager/releases**](https://github.com/soleki/download-manager/releases):
+
+- **Windows (portable):** `download-manager-windows-x64.zip` — unzip anywhere
+  and run `download-manager.exe`. The zip also contains `tdln.exe` for Telegram.
+- **Chromium extension:** `download-manager-chromium.zip` — unzip, open
+  `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and
+  pick the unzipped folder. Works in Chrome, Edge, Brave, Opera, Vivaldi, and Arc.
+- **Firefox extension:** `download-manager-firefox.zip` — open
+  `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on**, and
+  pick `manifest.json` inside the zip.
+
+The desktop app must be running for the extension to send downloads; the popup
+shows whether the local bridge on port `6801` is reachable.
+
+## Updates
+
+Once installed, the app checks the latest GitHub release on launch and every six
+hours. **Nothing is shown when you are up to date.** When a newer tag exists, an
+**Update vX.Y.Z** button appears in the top bar next to **Browse**; clicking it
+opens that release page so you can download the new portable build and
+extensions.
+
+Update checks are read-only and never download or run anything by themselves.
+
 ## Architecture
 
 | Crate | Responsibility |
@@ -133,12 +166,25 @@ Windows, `open -R` on macOS, and the first available of
 
 ### Confirmation dialog
 
-Browser downloads, extension downloads, and Telegram/MEGA files first open a
-confirmation dialog with the download link, an editable filename, an editable
-**Category** (pre-filled from the file extension, e.g. `.rar`/`.zip`/`.7z` →
-**Compressed**), and an editable **Save to** folder with **Browse**. The engine
-starts only after **Start Download**; the chosen category is carried through to
-the history entry. Queued downloads are shown one at a time with a counter.
+Browser downloads, extension downloads, typed URLs, and Telegram/MEGA files
+open an IDM-style dialog with the real server filename, size, category, and an
+editable **Save to** folder. Direct files start automatically as soon as the
+probe resolves, and the dialog turns into a live progress view (bytes, percent,
+speed, and time left) without a second interaction.
+
+- **Video pages** wait for a quality choice: every resolution yt-dlp found plus
+  an MP3 row, each with its size when the site reports one. The filename
+  extension follows the selected format.
+- **Duplicate names** show a warning and the exact name that will be used
+  (`name (1).ext`). **Download anyway** proceeds; the original file is kept.
+- **Cancel & delete** stops the transfer and removes the partial file, its
+  `.dmstate` resume sidecar, and any yt-dlp fragments. Completed files are
+  never deleted by the dialog.
+- When the transfer finishes the dialog shows the saved path and closes itself.
+
+Queued downloads are shown one at a time with a counter. If the server rejects a
+ranged probe (many do), the app starts a normal download anyway instead of
+reporting a dead end.
 
 ### Built-in browser
 

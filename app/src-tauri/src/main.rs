@@ -2588,6 +2588,102 @@ fn open_path(path: &Path) -> Result<(), String> {
     }
 }
 
+/* ---------- GitHub releases / in-app update check ---------- */
+
+/// Public repository that hosts the app releases and browser extensions.
+const RELEASES_REPO: &str = "soleki/download-manager";
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateCheck {
+    available: bool,
+    current: String,
+    latest: Option<String>,
+    url: Option<String>,
+    notes: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GithubRelease {
+    tag_name: String,
+    html_url: String,
+    #[serde(default)]
+    body: Option<String>,
+}
+
+fn version_parts(value: &str) -> Vec<u64> {
+    let trimmed = value.trim().trim_start_matches(['v', 'V']);
+    // Only the leading numeric version (`1.2.3`); a `-beta` suffix must not be
+    // read as a fourth component.
+    let prefix: String = trimmed
+        .chars()
+        .take_while(|ch| ch.is_ascii_digit() || *ch == '.')
+        .collect();
+    prefix
+        .split('.')
+        .filter(|part| !part.is_empty())
+        .filter_map(|part| part.parse::<u64>().ok())
+        .collect()
+}
+
+fn version_is_newer(latest: &str, current: &str) -> bool {
+    let latest = version_parts(latest);
+    let current = version_parts(current);
+    for index in 0..latest.len().max(current.len()) {
+        let next = latest.get(index).copied().unwrap_or(0);
+        let now = current.get(index).copied().unwrap_or(0);
+        if next != now {
+            return next > now;
+        }
+    }
+    false
+}
+
+/// Ask GitHub for the newest published release. Failures are reported as "no
+/// update" so a flaky connection never blocks the app or shows a scary dialog.
+#[tauri::command]
+async fn check_for_update() -> UpdateCheck {
+    let current = env!("CARGO_PKG_VERSION").to_string();
+    let mut result = UpdateCheck {
+        available: false,
+        current: current.clone(),
+        latest: None,
+        url: None,
+        notes: None,
+    };
+    let Ok(client) = reqwest::Client::builder()
+        .user_agent(format!("DownloadManager/{current}"))
+        .timeout(Duration::from_secs(15))
+        .build()
+    else {
+        return result;
+    };
+    let endpoint = format!("https://api.github.com/repos/{RELEASES_REPO}/releases/latest");
+    let Ok(response) = client.get(endpoint).send().await else {
+        return result;
+    };
+    if !response.status().is_success() {
+        return result;
+    }
+    let Ok(release) = response.json::<GithubRelease>().await else {
+        return result;
+    };
+    result.available = version_is_newer(&release.tag_name, &current);
+    result.latest = Some(release.tag_name);
+    result.url = Some(release.html_url);
+    result.notes = release.body.filter(|body| !body.trim().is_empty());
+    result
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return Err("Only http(s) links can be opened".into());
+    }
+    open_path(Path::new(trimmed))
+}
+
 #[tauri::command]
 fn get_history(app: AppHandle) -> Vec<HistoryEntry> {
     let st = app.state::<AppState>();
@@ -5069,6 +5165,8 @@ fn main() {
             open_file,
             reveal_path,
             get_history,
+            check_for_update,
+            open_external_url,
             remove_history,
             clear_history,
             open_browser,
@@ -5119,6 +5217,16 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compares_release_versions() {
+        assert!(version_is_newer("v0.2.0", "0.1.0"));
+        assert!(version_is_newer("1.0.0", "v0.9.9"));
+        assert!(version_is_newer("v0.1.10", "0.1.9"));
+        assert!(!version_is_newer("v0.1.0", "0.1.0"));
+        assert!(!version_is_newer("0.1.0-beta.1", "0.1.0"));
+        assert!(!version_is_newer("v0.0.9", "0.1.0"));
+    }
 
     #[test]
     fn parses_yt_dlp_progress_size() {

@@ -191,6 +191,22 @@ select:focus-visible {
   color: var(--text);
 }
 
+.update-btn {
+  border-color: transparent;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.update-btn:hover {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.update-btn svg {
+  color: var(--accent);
+}
+
 .dot {
   width: 8px;
   height: 8px;
