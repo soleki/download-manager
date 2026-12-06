@@ -36,6 +36,11 @@ use tower_http::cors::{Any, CorsLayer};
 /// Local port the browser extension talks to.
 const BRIDGE_PORT: u16 = 6801;
 
+/// IDM-style download button injected into every tab of the built-in browser.
+/// The placeholders are replaced with the running app's bridge port and a
+/// per-process token before the script is evaluated.
+const VIDEO_OVERLAY_SCRIPT: &str = include_str!("video_overlay.js");
+
 /// Some CDNs reject the default engine user-agent; a browser-like one avoids
 /// unnecessary 403s.
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) \
@@ -62,6 +67,9 @@ struct AppState {
     telegram_temp_dir: Arc<Mutex<Option<PathBuf>>>,
     pending_telegram_picker: Mutex<Option<PickerRequest>>,
     pending_mega_picker: Mutex<Option<PickerRequest>>,
+    /// Lets the injected video-overlay script reach the local bridge without
+    /// exposing the mutating endpoint to arbitrary web pages.
+    bridge_token: String,
 }
 
 /// Payload for a pending Telegram or Mega picker window. The frontend fetches
@@ -287,6 +295,104 @@ fn update_job(app: &AppHandle, id: &str, f: impl FnOnce(&mut JobRecord)) {
     }
 }
 
+/// Create a visible job for a Telegram/Mega download whose engine reports no
+/// byte-level progress. The picker can close immediately while the main window
+/// still shows that work is in flight.
+fn register_service_job(
+    app: &AppHandle,
+    url: String,
+    name: String,
+    kind: &str,
+    source: &str,
+    dest_dir: &Path,
+    total: u64,
+) -> String {
+    let id = {
+        let st = app.state::<AppState>();
+        st.next_id.fetch_add(1, Ordering::SeqCst).to_string()
+    };
+    let record = JobRecord {
+        view: JobView {
+            id: id.clone(),
+            url,
+            name,
+            kind: kind.to_string(),
+            state: "downloading".to_string(),
+            downloaded: 0,
+            total,
+            speed_bps: 0.0,
+            eta_secs: None,
+            error: None,
+            path: None,
+            started_at: now_millis() as u64,
+        },
+        connections: 1,
+        filename: None,
+        source: source.to_string(),
+        dest_dir: Some(dest_dir.to_path_buf()),
+        category: None,
+        cancel: None,
+        torrent: None,
+    };
+
+    let view = {
+        let st = app.state::<AppState>();
+        let mut jobs = st.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        jobs.insert(id.clone(), record);
+        jobs.get(&id).map(|rec| rec.view.clone())
+    };
+    if let Some(view) = view {
+        emit_view(app, view);
+    }
+    id
+}
+
+fn complete_service_job(app: &AppHandle, id: &str, paths: &[PathBuf]) {
+    let first = paths.first().cloned();
+    let bytes: u64 = paths
+        .iter()
+        .filter_map(|path| std::fs::metadata(path).ok())
+        .map(|meta| meta.len())
+        .sum();
+    update_job(app, id, |rec| {
+        rec.view.state = "completed".into();
+        rec.view.speed_bps = 0.0;
+        rec.view.eta_secs = None;
+        rec.view.error = None;
+        if bytes > 0 {
+            rec.view.total = bytes;
+            rec.view.downloaded = bytes;
+        } else if rec.view.total > 0 {
+            rec.view.downloaded = rec.view.total;
+        }
+        if let Some(path) = first {
+            if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
+                rec.view.name = name.to_string();
+            }
+            rec.view.path = Some(path.to_string_lossy().into_owned());
+        }
+    });
+}
+
+fn fail_service_job(app: &AppHandle, id: &str, message: &str) {
+    update_job(app, id, |rec| {
+        rec.view.state = "error".into();
+        rec.view.error = Some(message.to_string());
+        rec.view.speed_bps = 0.0;
+        rec.view.eta_secs = None;
+    });
+}
+
+fn video_overlay_script(app: &AppHandle) -> String {
+    let token = {
+        let st = app.state::<AppState>();
+        st.bridge_token.clone()
+    };
+    VIDEO_OVERLAY_SCRIPT
+        .replace("__DM_BRIDGE_PORT__", &BRIDGE_PORT.to_string())
+        .replace("__DM_BRIDGE_TOKEN__", &token)
+}
+
 fn display_name(url: &str) -> String {
     if url.to_ascii_lowercase().starts_with("magnet:") {
         return "Magnet download".to_string();
@@ -312,6 +418,20 @@ fn now_millis() -> u128 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis())
         .unwrap_or(0)
+}
+
+/// Per-process secret for the injected overlay's local bridge requests. It is
+/// never written to disk and changes on every launch.
+fn make_bridge_token() -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    format!(
+        "{:x}{:x}{:x}",
+        now.as_nanos(),
+        std::process::id(),
+        now.subsec_nanos() as usize
+    )
 }
 
 /// Persist a completed job in the history file and notify the UI.
@@ -1461,6 +1581,7 @@ fn create_tab_webview(
     let load_id = id.to_string();
     let title_app = app.clone();
     let title_id = id.to_string();
+    let overlay = video_overlay_script(app);
 
     window
         .add_child(
@@ -1487,6 +1608,9 @@ fn create_tab_webview(
                 .on_download(move |_webview, event| handle_browser_download(&download_app, event))
                 .on_page_load(move |webview, payload| {
                     let url = payload.url().to_string();
+                    // The overlay script is idempotent, so evaluating it on both
+                    // events covers early and late navigations.
+                    let _ = webview.eval(&overlay);
                     match payload.event() {
                         PageLoadEvent::Started => {
                             update_tab_state(&load_app, &load_id, Some(url), None);
@@ -1519,9 +1643,81 @@ fn create_tab_webview(
                 let _ = browser_new_tab_inner(&app, Some(target)).await;
             });
         });
+        install_video_bridge(app, &webview);
     }
     Ok(())
 }
+
+/// Receive messages from the injected video overlay. WebView2's message channel
+/// is not reachable from normal page scripts across origins and needs no CORS.
+#[cfg(windows)]
+fn install_video_bridge(app: &AppHandle, webview: &tauri::Webview) {
+    use webview2_com::{take_pwstr, WebMessageReceivedEventHandler};
+    use windows::core::PWSTR;
+
+    let bg_app = app.clone();
+    let result = webview.with_webview(move |platform| {
+        let controller = platform.controller();
+        let core = match unsafe { controller.CoreWebView2() } {
+            Ok(core) => core,
+            Err(err) => {
+                eprintln!("video overlay: cannot get WebView2 instance: {err}");
+                return;
+            }
+        };
+
+        let mut token = 0i64;
+        let handler = WebMessageReceivedEventHandler::create(Box::new(move |_sender, args| {
+            let Some(args) = args else {
+                return Ok(());
+            };
+            let mut message = PWSTR::null();
+            unsafe {
+                let _ = args.TryGetWebMessageAsString(&mut message);
+            }
+            let message = take_pwstr(message);
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(&message) else {
+                return Ok(());
+            };
+            if value.get("type").and_then(|value| value.as_str()) != Some("dm-download") {
+                return Ok(());
+            }
+            let Some(url) = value.get("url").and_then(|value| value.as_str()) else {
+                return Ok(());
+            };
+            let url = url.trim().to_string();
+            if !(url.starts_with("http://") || url.starts_with("https://")) {
+                return Ok(());
+            }
+            let app = bg_app.clone();
+            tauri::async_runtime::spawn(async move {
+                if is_telegram_link(&url) {
+                    let dir = current_download_dir(&app).to_string_lossy().into_owned();
+                    let _ = open_telegram_picker(app, url, Some(dir)).await;
+                } else if is_mega_link(&url) {
+                    let dir = current_download_dir(&app).to_string_lossy().into_owned();
+                    let _ = open_mega_picker(app, url, Some(dir)).await;
+                } else {
+                    let _ = enqueue_pending(&app, url, None, None, "browser").await;
+                }
+            });
+            Ok(())
+        }));
+
+        unsafe {
+            if let Err(err) = core.add_WebMessageReceived(&handler, &mut token) {
+                eprintln!("video overlay: cannot register message handler: {err}");
+            }
+        }
+    });
+
+    if let Err(err) = result {
+        eprintln!("video overlay: cannot install bridge: {err}");
+    }
+}
+
+#[cfg(not(windows))]
+fn install_video_bridge(_app: &AppHandle, _webview: &tauri::Webview) {}
 
 fn create_browser(app: &AppHandle, first: Option<tauri::Url>) -> Result<(), String> {
     if let Some(window) = app.get_window("browser") {
@@ -2017,12 +2213,25 @@ fn forbidden() -> AxumResponse {
         .into_response()
 }
 
+/// The built-in browser's injected overlay cannot use an extension origin.
+/// It authenticates with a per-launch token instead.
+fn token_allowed(headers: &HeaderMap, app: &AppHandle) -> bool {
+    let Some(token) = headers
+        .get("x-dm-token")
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    let st = app.state::<AppState>();
+    token == st.bridge_token
+}
+
 async fn bridge_add(
     AxumState(app): AxumState<AppHandle>,
     headers: HeaderMap,
     Json(req): Json<AddRequest>,
 ) -> AxumResponse {
-    if !origin_allowed(&headers) {
+    if !origin_allowed(&headers) && !token_allowed(&headers, &app) {
         return forbidden();
     }
 
@@ -2175,7 +2384,8 @@ async fn get_telegram_media(app: AppHandle, url: String) -> Result<Vec<TelegramM
         .map_err(|e| e.to_string())
 }
 
-/// Download selected Telegram files
+/// Start selected Telegram files and return immediately. The picker window can
+/// close while the main window keeps tracking the batch as a normal job.
 #[tauri::command]
 async fn download_telegram_files(
     app: AppHandle,
@@ -2183,41 +2393,99 @@ async fn download_telegram_files(
     dest_dir: String,
     url: Option<String>,
 ) -> Result<Vec<String>, String> {
-    let st = app.state::<AppState>();
-    let downloader = st
-        .telegram_downloader
-        .get_or_try_init(|| async {
-            TelegramDownloader::new_with_namespace(current_telegram_namespace(&app))
-                .map_err(|e| e.to_string())
-        })
-        .await?;
-
-    let options = TelegramDownloadOptions {
-        output_dir: PathBuf::from(dest_dir),
-        selected_files: files.iter().map(|f| f.id).collect(),
-        max_concurrent: 4,
-    };
-
-    let downloaded = downloader
-        .download_files(files, options)
-        .await
-        .map_err(|e| format!("{}", e))?;
-
-    let origin = url.as_deref().unwrap_or("telegram");
-    for file in &downloaded {
-        if let Some(local) = &file.local_path {
-            record_direct_download(&app, local, origin, "telegram");
-        }
+    let selected: Vec<TelegramMediaFile> = files.into_iter().filter(|file| file.selected).collect();
+    if selected.is_empty() {
+        return Err("Select at least one file to download.".into());
     }
 
-    Ok(downloaded
+    let dest = PathBuf::from(&dest_dir);
+    std::fs::create_dir_all(&dest)
+        .map_err(|e| format!("Failed to create {}: {e}", dest.display()))?;
+
+    let origin = url.unwrap_or_else(|| "telegram".into());
+    let namespace = current_telegram_namespace(&app);
+    let total: u64 = selected
         .iter()
-        .filter_map(|f| {
-            f.local_path
-                .as_ref()
-                .map(|p| p.to_string_lossy().to_string())
-        })
-        .collect())
+        .map(|file| file.file_size.max(0) as u64)
+        .sum();
+    let first_name = selected
+        .first()
+        .map(|file| file.file_name.clone())
+        .unwrap_or_else(|| "Telegram download".into());
+    let name = if selected.len() > 1 {
+        format!("{first_name} +{} more", selected.len() - 1)
+    } else {
+        first_name
+    };
+
+    let job_id = register_service_job(
+        &app,
+        origin.clone(),
+        name,
+        "telegram",
+        "telegram",
+        &dest,
+        total,
+    );
+
+    // Clear the request so a picker opened later does not replay this batch.
+    {
+        let st = app.state::<AppState>();
+        *st.pending_telegram_picker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    let downloader_cell = {
+        let st = app.state::<AppState>();
+        st.telegram_downloader.clone()
+    };
+    let bg_app = app.clone();
+    let bg_id = job_id.clone();
+    tauri::async_runtime::spawn(async move {
+        let result = async {
+            let downloader = downloader_cell
+                .get_or_try_init(|| async {
+                    TelegramDownloader::new_with_namespace(namespace.clone())
+                        .map_err(|e| e.to_string())
+                })
+                .await?;
+            let options = TelegramDownloadOptions {
+                output_dir: dest.clone(),
+                selected_files: selected.iter().map(|file| file.id).collect(),
+                max_concurrent: 4,
+            };
+            downloader
+                .download_files(selected, options)
+                .await
+                .map_err(|e| e.to_string())
+        }
+        .await;
+
+        match result {
+            Ok(downloaded) => {
+                let mut paths = Vec::new();
+                for file in &downloaded {
+                    if let Some(local) = &file.local_path {
+                        record_direct_download(&bg_app, local, &origin, "telegram");
+                        paths.push(local.clone());
+                    }
+                }
+                if paths.is_empty() {
+                    fail_service_job(
+                        &bg_app,
+                        &bg_id,
+                        "Telegram did not report a downloaded file.",
+                    );
+                } else {
+                    complete_service_job(&bg_app, &bg_id, &paths);
+                }
+            }
+            Err(error) => fail_service_job(&bg_app, &bg_id, &error),
+        }
+    });
+
+    Ok(vec![job_id])
 }
 
 /// Open the Telegram file picker dialog
@@ -2666,7 +2934,7 @@ async fn get_mega_content(app: AppHandle, url: String) -> Result<MegaContentResp
     })
 }
 
-/// Download selected Mega files
+/// Start selected Mega files and return immediately.
 #[tauri::command]
 async fn download_mega_files(
     app: AppHandle,
@@ -2674,38 +2942,74 @@ async fn download_mega_files(
     dest_dir: String,
     url: Option<String>,
 ) -> Result<Vec<String>, String> {
-    let st = app.state::<AppState>();
-    let downloader = st
-        .mega_downloader
-        .get_or_init(|| async { MegaDownloader::new() })
-        .await;
-
-    let selected_handles: Vec<String> = files
-        .iter()
-        .filter(|f| !f.is_folder)
-        .map(|f| f.handle.clone())
+    let selected: Vec<MegaFile> = files
+        .into_iter()
+        .filter(|file| file.selected && !file.is_folder)
         .collect();
-
-    let options = MegaDownloadOptions {
-        output_dir: PathBuf::from(dest_dir),
-        selected_handles,
-        max_concurrent: 4,
-    };
-
-    let downloaded = downloader
-        .download_files(files, options)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let origin = url.as_deref().unwrap_or("mega");
-    for path in &downloaded {
-        record_direct_download(&app, path, origin, "mega");
+    if selected.is_empty() {
+        return Err("Select at least one file to download.".into());
     }
 
-    Ok(downloaded
-        .into_iter()
-        .map(|p| p.to_string_lossy().to_string())
-        .collect())
+    let dest = PathBuf::from(&dest_dir);
+    std::fs::create_dir_all(&dest)
+        .map_err(|e| format!("Failed to create {}: {e}", dest.display()))?;
+
+    let origin = url.unwrap_or_else(|| "mega".into());
+    let total: u64 = selected.iter().map(|file| file.size).sum();
+    let first_name = selected
+        .first()
+        .map(|file| file.name.clone())
+        .unwrap_or_else(|| "Mega download".into());
+    let name = if selected.len() > 1 {
+        format!("{first_name} +{} more", selected.len() - 1)
+    } else {
+        first_name
+    };
+
+    let job_id = register_service_job(&app, origin.clone(), name, "mega", "mega", &dest, total);
+
+    {
+        let st = app.state::<AppState>();
+        *st.pending_mega_picker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    let downloader_cell = {
+        let st = app.state::<AppState>();
+        st.mega_downloader.clone()
+    };
+    let bg_app = app.clone();
+    let bg_id = job_id.clone();
+    tauri::async_runtime::spawn(async move {
+        let downloader = downloader_cell
+            .get_or_init(|| async { MegaDownloader::new() })
+            .await;
+
+        let selected_handles: Vec<String> =
+            selected.iter().map(|file| file.handle.clone()).collect();
+        let options = MegaDownloadOptions {
+            output_dir: dest.clone(),
+            selected_handles,
+            max_concurrent: 4,
+        };
+
+        match downloader.download_files(selected, options).await {
+            Ok(downloaded) => {
+                for path in &downloaded {
+                    record_direct_download(&bg_app, path, &origin, "mega");
+                }
+                if downloaded.is_empty() {
+                    fail_service_job(&bg_app, &bg_id, "Mega did not report a downloaded file.");
+                } else {
+                    complete_service_job(&bg_app, &bg_id, &downloaded);
+                }
+            }
+            Err(error) => fail_service_job(&bg_app, &bg_id, &error.to_string()),
+        }
+    });
+
+    Ok(vec![job_id])
 }
 
 /// Open the Mega file picker dialog
@@ -2771,6 +3075,12 @@ fn get_pending_mega_picker(app: AppHandle) -> Option<PickerRequest> {
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     pending
+}
+
+/// Let a picker close itself once the download has been accepted.
+#[tauri::command]
+fn close_picker(window: tauri::WebviewWindow) -> Result<(), String> {
+    window.close().map_err(|e| e.to_string())
 }
 
 /// Response for Mega content
@@ -2845,6 +3155,7 @@ fn main() {
                 telegram_temp_dir: Arc::new(Mutex::new(None)),
                 pending_telegram_picker: Mutex::new(None),
                 pending_mega_picker: Mutex::new(None),
+                bridge_token: make_bridge_token(),
             });
 
             // Initialize Telegram downloader
@@ -2917,7 +3228,8 @@ fn main() {
             telegram_logout,
             set_telegram_namespace,
             set_telegram_temp_dir,
-            get_telegram_temp_dir
+            get_telegram_temp_dir,
+            close_picker
         ])
         .run(tauri::generate_context!())
         .expect("error while running the download manager");

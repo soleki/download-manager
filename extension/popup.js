@@ -151,15 +151,15 @@ async function loadMedia() {
 }
 
 async function loadSettings() {
-  const defaults = { bridgePort: 6801, intercept: false };
+  const defaults = { bridgePort: 6801, interceptDownloads: true };
   try {
     const stored = await call(api.storage.local, "get", defaults);
     const settings = { ...defaults, ...(stored || {}) };
     els.port.value = settings.bridgePort;
-    els.intercept.checked = Boolean(settings.intercept);
+    els.intercept.checked = settings.interceptDownloads !== false;
   } catch {
     els.port.value = defaults.bridgePort;
-    els.intercept.checked = defaults.intercept;
+    els.intercept.checked = true;
   }
 }
 
@@ -172,7 +172,7 @@ async function savePort() {
 }
 
 async function saveIntercept() {
-  await call(api.storage.local, "set", { intercept: els.intercept.checked });
+  await call(api.storage.local, "set", { interceptDownloads: els.intercept.checked });
 }
 
 els.sendPage.addEventListener("click", sendThisPage);

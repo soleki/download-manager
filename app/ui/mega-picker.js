@@ -174,27 +174,22 @@ async function startDownload() {
   els.start.disabled = true;
   els.cancel.disabled = true;
   showError("");
-  els.sourceInfo.textContent = "Downloading selected files…";
+  els.sourceInfo.textContent = "Starting download…";
 
-  let success = false;
   try {
-    const result = await invoke("download_mega_files", {
+    await invoke("download_mega_files", {
       files: selectedFiles.map(f => ({ ...f, selected: true })),
       destDir: folder,
       url: currentUrl,
     });
-    const count = Array.isArray(result) ? result.length : 0;
-    els.sourceInfo.textContent = count
-      ? `Downloaded ${count} file${count === 1 ? "" : "s"} to ${folder}`
-      : "Download finished";
-    els.title.textContent = "Download Complete";
-    success = true;
+    // Mega downloads continue in the main window, so close the picker instead
+    // of leaving it disabled while the transfer runs.
+    await invoke("close_picker");
   } catch (err) {
     showError(errorText(err));
-  } finally {
     busy = false;
     els.cancel.disabled = false;
-    els.start.disabled = success ? true : !currentFiles.some(f => f.selected && !f.is_folder);
+    els.start.disabled = !currentFiles.some(f => f.selected && !f.is_folder);
   }
 }
 
@@ -205,8 +200,11 @@ async function cancel() {
   els.cancel.disabled = true;
   try {
     clear();
-  } finally {
+    await invoke("close_picker");
+  } catch (err) {
+    showError(errorText(err));
     busy = false;
+    els.cancel.disabled = false;
   }
 }
 

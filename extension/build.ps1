@@ -11,6 +11,7 @@ $dist = Join-Path $root "dist"
 
 $common = @(
     "background.js",
+    "content.js",
     "popup.html",
     "popup.css",
     "popup.js"

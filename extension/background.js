@@ -20,12 +20,15 @@ const MEDIA_RE =
 const mediaByTab = new Map();
 
 async function getSettings() {
-  const defaults = { bridgePort: 6801, intercept: false };
+  // Taking over downloads is the point of the extension, so it is on by
+  // default. The popup still lets the user turn it off.
+  const defaults = { bridgePort: 6801, interceptDownloads: true };
   try {
     const stored = await call(api.storage.local, "get", defaults);
-    return { ...defaults, ...(stored || {}) };
+    const merged = { ...defaults, ...(stored || {}) };
+    return { ...merged, intercept: merged.interceptDownloads !== false };
   } catch {
-    return defaults;
+    return { ...defaults, intercept: true };
   }
 }
 
@@ -129,7 +132,7 @@ api.contextMenus.onClicked.addListener((info) => {
 // Optionally take over regular browser downloads.
 api.downloads.onCreated.addListener(async (item) => {
   const { intercept } = await getSettings();
-  if (!intercept) return;
+  if (!intercept || !item || item.id == null) return;
   const url = item.finalUrl || item.url;
   if (!/^https?:\/\//i.test(url)) return;
 
@@ -223,7 +226,7 @@ async function mediaForActiveTab() {
   return { urls, tabUrl: tab.url || "" };
 }
 
-api.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+api.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || typeof message.type !== "string") return false;
 
   if (message.type === "send") {
@@ -232,6 +235,39 @@ api.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       .catch((err) => ({ ok: false, error: String(err) }));
     // Firefox resolves the listener through the returned Promise; Chromium
     // needs `true` plus an explicit sendResponse call.
+    if (isFirefox) return reply;
+    reply.then(sendResponse);
+    return true;
+  }
+
+  if (message.type === "send-media") {
+    const tabId = sender && sender.tab ? sender.tab.id : undefined;
+    let url = "";
+    if (typeof message.mediaUrl === "string" && /^https?:\/\//i.test(message.mediaUrl)) {
+      url = message.mediaUrl;
+    }
+    if (!url && tabId != null) {
+      const sniffed = Array.from(mediaByTab.get(tabId) ?? []);
+      // Prefer real video containers over thumbnails or tracker beacons.
+      url =
+        sniffed.find((item) => /\.(mp4|m4v|webm|mkv|mov|ts|m3u8|mpd)(\?|#|$)/i.test(item)) ||
+        sniffed.find((item) => MEDIA_RE.test(item)) ||
+        "";
+    }
+    if (!url && typeof message.pageUrl === "string" && /^https?:\/\//i.test(message.pageUrl)) {
+      url = message.pageUrl;
+    }
+
+    const reply = (!url
+      ? Promise.resolve({ ok: false, error: "No downloadable media URL found" })
+      : sendToApp(url)
+          .then((view) => ({ ok: true, view }))
+          .catch((err) => ({ ok: false, error: String(err) }))
+    ).then((result) => {
+      flashBadge(Boolean(result && result.ok));
+      return result;
+    });
+
     if (isFirefox) return reply;
     reply.then(sendResponse);
     return true;

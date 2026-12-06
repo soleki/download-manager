@@ -440,6 +440,8 @@ const BLOCKED_HOSTS: &[&str] = &[
     "omtrdc.net",
     "openx.net",
     "optimizely.com",
+    "flickrr.net",
+    "pictures.flickrr.net",
     "popads.net",
     "propellerads.com",
     "pubmatic.com",
@@ -826,6 +828,25 @@ fn is_web_url(url: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// True when a popup target shares a host (or parent domain) with the page that
+/// opened it. Ad popunders almost always jump to an unrelated domain.
+fn hosts_match(source: &str, target: &str) -> bool {
+    let Ok(source) = tauri::Url::parse(source) else {
+        return false;
+    };
+    let Ok(target) = tauri::Url::parse(target) else {
+        return false;
+    };
+    let (Some(source_host), Some(target_host)) = (source.host_str(), target.host_str()) else {
+        return false;
+    };
+    let source_host = source_host.to_ascii_lowercase();
+    let target_host = target_host.to_ascii_lowercase();
+    source_host == target_host
+        || source_host.ends_with(&format!(".{target_host}"))
+        || target_host.ends_with(&format!(".{source_host}"))
+}
+
 /// Windows: WebView2 network request interception and popup handling.
 #[cfg(windows)]
 fn install_windows_network_filter(
@@ -892,6 +913,7 @@ fn install_windows_network_filter(
             }
 
             if let Some(open) = popup {
+                let source_core = core.clone();
                 let handler =
                     NewWindowRequestedEventHandler::create(Box::new(move |_sender, args| {
                         let Some(args) = args else {
@@ -903,7 +925,29 @@ fn install_windows_network_filter(
 
                         let mut initiated = BOOL::from(false);
                         let _ = args.IsUserInitiated(&mut initiated);
-                        if initiated.as_bool() && is_web_url(&uri) && !is_blocked(&uri) {
+
+                        let mut source = PWSTR::null();
+                        let _ = source_core.Source(&mut source);
+                        let source = take_pwstr(source);
+
+                        // Script popups with explicit window features are the
+                        // classic ad/popunder shape. Cross-site popups are also
+                        // suppressed; a real "open in new tab" stays on-site.
+                        let mut script_popup = false;
+                        if let Ok(features) = args.WindowFeatures() {
+                            let mut has_size = BOOL::from(false);
+                            let mut has_position = BOOL::from(false);
+                            let _ = features.HasSize(&mut has_size);
+                            let _ = features.HasPosition(&mut has_position);
+                            script_popup = has_size.as_bool() || has_position.as_bool();
+                        }
+
+                        if initiated.as_bool()
+                            && !script_popup
+                            && is_web_url(&uri)
+                            && !is_blocked(&uri)
+                            && hosts_match(&source, &uri)
+                        {
                             open(uri);
                         }
                         // In every case the original popup window is suppressed;
@@ -938,6 +982,24 @@ mod tests {
         assert!(is_blocked("https://www.google-analytics.com/analytics.js"));
         assert!(is_blocked("https://ads.example.com/slot.js"));
         assert!(is_blocked("https://tracking.example.com/pixel"));
+        assert!(is_blocked("https://pictures.flickrr.net/abc/def.webp"));
+    }
+
+    #[test]
+    fn popup_hosts_must_match() {
+        assert!(hosts_match(
+            "https://filemirage.com/file/jldbg8wz",
+            "https://filemirage.com/pricing"
+        ));
+        assert!(hosts_match(
+            "https://www.example.com/page",
+            "https://example.com/other"
+        ));
+        assert!(!hosts_match(
+            "https://filemirage.com/file/jldbg8wz",
+            "https://pictures.flickrr.net/ad.webp"
+        ));
+        assert!(!hosts_match("about:blank", "https://ads.example.com"));
     }
 
     #[test]

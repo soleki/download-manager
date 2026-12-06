@@ -170,30 +170,22 @@ async function startDownload() {
   els.start.disabled = true;
   els.cancel.disabled = true;
   showError("");
-  els.sourceInfo.textContent = "Downloading selected files…";
+  els.sourceInfo.textContent = "Starting download…";
 
-  let success = false;
   try {
-    const result = await invoke("download_telegram_files", {
+    await invoke("download_telegram_files", {
       files: selectedFiles.map(f => ({ ...f, selected: true })),
       destDir: folder,
       url: currentUrl,
     });
-    const count = Array.isArray(result) ? result.length : 0;
-    els.sourceInfo.textContent =
-      count > 0 ? `Downloaded ${count} file${count === 1 ? "" : "s"} to ${folder}` : "Download finished";
-    els.title.textContent = "Download Complete";
-    success = true;
+    // The download runs in the main window; close so the picker never looks
+    // stuck while tdln is working.
+    await invoke("close_picker");
   } catch (err) {
     showError(errorText(err));
-  } finally {
     busy = false;
     els.cancel.disabled = false;
-    if (success) {
-      els.start.disabled = true;
-    } else {
-      els.start.disabled = !currentFiles.some(f => f.selected);
-    }
+    els.start.disabled = !currentFiles.some(f => f.selected);
   }
 }
 
@@ -204,8 +196,11 @@ async function cancel() {
   els.cancel.disabled = true;
   try {
     clear();
-  } finally {
+    await invoke("close_picker");
+  } catch (err) {
+    showError(errorText(err));
     busy = false;
+    els.cancel.disabled = false;
   }
 }
 

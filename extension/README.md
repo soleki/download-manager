@@ -85,11 +85,16 @@ Firefox requires `browser_specific_settings.gecko.id`; this build uses
   send the page or any item to the app.
 - **Right-click menu** — *Download with Download Manager* on a link, video,
   audio, or image.
-- **Take over browser downloads** — toggle in the popup. When enabled, browser
+- **Take over browser downloads** — enabled by default; toggle it in the popup
+  if you want Firefox/Chrome to handle downloads itself. When enabled, browser
   downloads are cancelled and re-sent to the app. Every takeover opens the
   app's IDM-style confirmation dialog (link, filename, category, save folder)
   before the engine starts; nothing is written until you press **Start
   Download**.
+- **Video download button** — every page gets a small dark download button in
+  the top-right corner of a playing video (or a hovered video). Click it to send
+  the direct media URL to the app. If the page hides the real stream URL, the
+  page URL is sent instead and the app probes it.
 - **Telegram and MEGA links** — forwarding a `t.me/...` or `mega.nz/...` link
   opens the app's file picker instead of a plain download.
 - **Bridge port** — must match the app's bridge port (default `6801`).
@@ -124,4 +129,12 @@ it in the app dialog.
 - **Media list empty** — some players load segments dynamically; play the video
   briefly, then reopen the popup. DRM streams (Netflix, Prime Video, Spotify)
   cannot be captured.
+- **Firefox still downloads files itself** — open the extension popup and check
+  **Take over browser downloads**. It is on for new installs, but an older stored
+  setting may keep it off. Also confirm the add-on's permission prompt included
+  *Download files and read or modify the browser's download history*; if not,
+  remove and reload the add-on, then allow it.
 - **Firefox doesn't respond** — reload the temporary add-on after rebuilding.
+- **No video button** — the button appears only for `<video>` elements that are
+  playing or hovered, and only in the top-level page or iframes the browser
+  exposes. Refresh after installing or updating the extension.
