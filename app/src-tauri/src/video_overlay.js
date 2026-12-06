@@ -12,7 +12,9 @@
   var button = null;
   var activeVideo = null;
   var hoverVideo = null;
+  var buttonHover = false;
   var bound = new WeakSet();
+  var videos = [];
   var resetTimer = null;
 
   var ICON_DOWNLOAD =
@@ -45,6 +47,14 @@
       "</button>";
     button = shadow.querySelector("button");
     button.addEventListener("click", onClick, true);
+    button.addEventListener("pointerenter", function () {
+      buttonHover = true;
+      updatePosition();
+    });
+    button.addEventListener("pointerleave", function () {
+      buttonHover = false;
+      updatePosition();
+    });
   }
 
   function sendToApp(url) {
@@ -143,11 +153,13 @@
       rect.right > 0 &&
       rect.top < window.innerHeight &&
       rect.left < window.innerWidth;
-    var playing = !video.paused && !video.ended;
     var hovered = hoverVideo === video;
     var fullscreen = document.fullscreenElement === video;
 
-    if (!onScreen || (!playing && !hovered && !fullscreen)) {
+    // The button stays hidden until the pointer is actually over the video, so
+    // it never covers the picture while watching. Keep it visible while the
+    // pointer is on the button itself (moving to it must not hide it).
+    if (!onScreen || (!hovered && !buttonHover && !fullscreen)) {
       button.style.display = "none";
       return;
     }
@@ -175,6 +187,7 @@
   function bind(video) {
     if (!video || video.tagName !== "VIDEO" || bound.has(video)) return;
     bound.add(video);
+    videos.push(video);
 
     ["play", "playing", "loadedmetadata"].forEach(function (name) {
       video.addEventListener(
@@ -223,14 +236,35 @@
     }
   }
 
+  // YouTube's "Skip navigation" button runs a handler that moves keyboard
+  // focus to the page container about 200 ms after any click. That quietly
+  // breaks typing in the search box (and every other field), so drop the
+  // button before YouTube can handle the click. It is re-added by SPA
+  // navigation, hence the repeat.
+  function fixYouTubeFocus() {
+    if (!/(^|\.)youtube\.com$/i.test(location.hostname)) return;
+    var buttons = document.querySelectorAll("button");
+    for (var i = 0; i < buttons.length; i += 1) {
+      var label = (buttons[i].innerText || "").trim();
+      if (/^skip (navigation|to (main )?content)$/i.test(label)) {
+        buttons[i].remove();
+      }
+    }
+  }
+
   // Run independently of the overlay setup so a page with no <video> (the
-  // YouTube home/search page) still dismisses the consent wall.
+  // YouTube home/search page) still fixes the consent wall and focus.
   dismissConsent();
-  setInterval(dismissConsent, 700);
+  fixYouTubeFocus();
+  setInterval(function () {
+    dismissConsent();
+    fixYouTubeFocus();
+  }, 500);
 
   function start() {
     buildUi();
     scan(document.documentElement || document.body);
+    document.addEventListener("pointerdown", fixYouTubeFocus, true);
 
     if (window.MutationObserver) {
       new MutationObserver(function (records) {
@@ -244,33 +278,57 @@
       });
     }
 
-    document.addEventListener(
-      "pointerover",
-      function (event) {
-        var target = event.target;
-        if (!target || !target.closest) return;
-        var video = target.tagName === "VIDEO" ? target : target.closest("video");
-        if (video) {
-          hoverVideo = video;
-          bind(video);
-          activate(video);
+    // Player sites (notably YouTube) cover the <video> with control layers, so
+    // "is the pointer on a video element?" is usually false. Hit-test the
+    // pointer against every known video's rectangle instead.
+    function trackPointer(event) {
+      var x = event.clientX;
+      var y = event.clientY;
+      var best = null;
+      var bestArea = 0;
+      var live = [];
+      for (var i = 0; i < videos.length; i += 1) {
+        var video = videos[i];
+        if (!video.isConnected) continue;
+        live.push(video);
+        var rect = video.getBoundingClientRect();
+        if (
+          rect.width < 80 ||
+          rect.height < 50 ||
+          x < rect.left ||
+          x > rect.right ||
+          y < rect.top ||
+          y > rect.bottom
+        ) {
+          continue;
         }
-      },
-      true,
-    );
-    document.addEventListener(
-      "pointerout",
-      function (event) {
-        var target = event.target;
-        if (!target || !target.closest) return;
-        var video = target.tagName === "VIDEO" ? target : target.closest("video");
-        if (video && hoverVideo === video) {
-          hoverVideo = null;
-          updatePosition();
+        var area = rect.width * rect.height;
+        if (area > bestArea) {
+          bestArea = area;
+          best = video;
         }
-      },
-      true,
-    );
+      }
+      videos = live;
+      if (best !== hoverVideo) {
+        hoverVideo = best;
+        if (best) {
+          bind(best);
+          activate(best);
+        }
+      }
+      updatePosition();
+    }
+
+    document.addEventListener("pointermove", trackPointer, {
+      passive: true,
+      capture: true,
+    });
+    document.addEventListener("pointerleave", function () {
+      if (hoverVideo) {
+        hoverVideo = null;
+        updatePosition();
+      }
+    });
 
     window.addEventListener("scroll", updatePosition, {
       passive: true,

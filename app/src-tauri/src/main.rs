@@ -180,7 +180,8 @@ struct TabsView {
     active: Option<String>,
 }
 
-/// A download waiting for the IDM-style confirmation dialog.
+/// A download shown in the IDM-style dialog. Direct files start automatically;
+/// video pages wait for a quality choice.
 #[derive(Clone)]
 struct PendingDownload {
     id: String,
@@ -190,6 +191,21 @@ struct PendingDownload {
     source: String,
     dest_dir: PathBuf,
     category: String,
+    /// Resolved by probing the URL (or yt-dlp for video pages).
+    video: bool,
+    formats: Vec<VideoFormatOption>,
+    job_id: Option<String>,
+    /// `queued`, `preparing`, `ready`, `duplicate`, `downloading`, `completed`,
+    /// `error`.
+    state: String,
+    size: Option<u64>,
+    downloaded: u64,
+    speed_bps: f64,
+    eta_secs: Option<f64>,
+    path: Option<String>,
+    error: Option<String>,
+    allow_duplicate: bool,
+    prepared: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -204,6 +220,21 @@ struct PendingView {
     source: String,
     index: usize,
     total: usize,
+    video: bool,
+    formats: Vec<VideoFormatOption>,
+    job_id: Option<String>,
+    state: String,
+    size: Option<u64>,
+    downloaded: u64,
+    speed_bps: f64,
+    eta_secs: Option<f64>,
+    path: Option<String>,
+    error: Option<String>,
+    /// A file with this name is already in the destination folder.
+    target_exists: bool,
+    /// The name the engine will actually write when the user allows an
+    /// overwrite (`name (1).ext`).
+    unique_name: String,
 }
 
 fn current_download_dir(app: &AppHandle) -> PathBuf {
@@ -983,11 +1014,35 @@ struct YtDlpFormat {
 }
 
 #[derive(Debug, Deserialize)]
+struct YtDlpMediaFormat {
+    #[serde(default)]
+    format_id: Option<String>,
+    #[serde(default)]
+    ext: Option<String>,
+    #[serde(default)]
+    height: Option<u32>,
+    #[serde(default)]
+    vcodec: Option<String>,
+    #[serde(default)]
+    acodec: Option<String>,
+    #[serde(default)]
+    filesize: Option<u64>,
+    #[serde(default)]
+    filesize_approx: Option<u64>,
+    #[serde(default)]
+    tbr: Option<f64>,
+}
+
+#[derive(Debug, Deserialize)]
 struct YtDlpInfo {
     #[serde(default)]
     id: Option<String>,
     #[serde(default)]
     title: Option<String>,
+    #[serde(default)]
+    duration: Option<f64>,
+    #[serde(default)]
+    thumbnail: Option<String>,
     #[serde(default)]
     filesize: Option<u64>,
     #[serde(default)]
@@ -996,6 +1051,216 @@ struct YtDlpInfo {
     requested_formats: Option<Vec<YtDlpFormat>>,
     #[serde(default)]
     requested_downloads: Option<Vec<YtDlpFormat>>,
+    #[serde(default)]
+    formats: Vec<YtDlpMediaFormat>,
+}
+
+/// One row in the IDM-style quality picker.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct VideoFormatOption {
+    /// yt-dlp selector, for example `137+140` or `140`.
+    id: String,
+    label: String,
+    height: Option<u32>,
+    ext: String,
+    size: Option<u64>,
+    audio_only: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct VideoInfoView {
+    id: Option<String>,
+    title: String,
+    size: Option<u64>,
+    duration: Option<f64>,
+    thumbnail: Option<String>,
+    formats: Vec<VideoFormatOption>,
+}
+
+fn format_size(format: &YtDlpMediaFormat) -> Option<u64> {
+    format.filesize.or(format.filesize_approx)
+}
+
+/// Turn yt-dlp's format list into the handful of choices a person expects:
+/// one row per resolution plus an audio row, with sizes when known.
+fn build_video_formats(info: &YtDlpInfo, ffmpeg: bool) -> Vec<VideoFormatOption> {
+    let audio = info
+        .formats
+        .iter()
+        .filter(|format| {
+            format
+                .acodec
+                .as_deref()
+                .map(|codec| codec != "none")
+                .unwrap_or(false)
+                && format
+                    .vcodec
+                    .as_deref()
+                    .map(|codec| codec == "none")
+                    .unwrap_or(false)
+                && format.format_id.is_some()
+        })
+        .max_by(|a, b| {
+            let ext_rank = |format: &YtDlpMediaFormat| {
+                if format.ext.as_deref() == Some("m4a") {
+                    2
+                } else if format.ext.as_deref() == Some("mp3") {
+                    1
+                } else {
+                    0
+                }
+            };
+            ext_rank(a).cmp(&ext_rank(b)).then_with(|| {
+                format_size(a)
+                    .unwrap_or(0)
+                    .cmp(&format_size(b).unwrap_or(0))
+            })
+        });
+    let audio_hint = audio.and_then(|format| {
+        format.format_id.clone().map(|id| {
+            (
+                id,
+                format_size(format),
+                format.ext.clone().unwrap_or_default(),
+            )
+        })
+    });
+
+    let mut by_height: std::collections::BTreeMap<u32, &YtDlpMediaFormat> =
+        std::collections::BTreeMap::new();
+    for format in &info.formats {
+        let has_video = format
+            .vcodec
+            .as_deref()
+            .map(|codec| codec != "none")
+            .unwrap_or(false);
+        let (Some(height), Some(id), true) = (format.height, format.format_id.as_ref(), has_video)
+        else {
+            continue;
+        };
+        if id.is_empty() || height == 0 {
+            continue;
+        }
+        let has_audio = format
+            .acodec
+            .as_deref()
+            .map(|codec| codec != "none")
+            .unwrap_or(false);
+        if !has_audio && !ffmpeg {
+            continue;
+        }
+        let better = by_height.get(&height).map_or(true, |current| {
+            let score = |candidate: &YtDlpMediaFormat| {
+                let mp4 = candidate.ext.as_deref() == Some("mp4");
+                (mp4 as u8, candidate.tbr.unwrap_or(0.0))
+            };
+            score(format) > score(current)
+        });
+        if better {
+            by_height.insert(height, format);
+        }
+    }
+
+    let mut options = Vec::new();
+    for (height, format) in by_height.iter().rev() {
+        let has_audio = format
+            .acodec
+            .as_deref()
+            .map(|codec| codec != "none")
+            .unwrap_or(false);
+        let selector = if has_audio {
+            format.format_id.clone().unwrap_or_default()
+        } else {
+            match &audio_hint {
+                Some((audio_id, _, _)) => {
+                    format!("{}+{}", format.format_id.as_deref().unwrap_or(""), audio_id)
+                }
+                None => format.format_id.clone().unwrap_or_default(),
+            }
+        };
+        let size = if has_audio {
+            format_size(format)
+        } else {
+            format_size(format).map(|video| {
+                video.saturating_add(audio_hint.as_ref().and_then(|hint| hint.1).unwrap_or(0))
+            })
+        };
+        // Separate video+audio streams are merged into MP4 by ffmpeg.
+        let ext = if !has_audio && ffmpeg {
+            "mp4".to_string()
+        } else {
+            format.ext.clone().unwrap_or_else(|| "mp4".into())
+        };
+        options.push(VideoFormatOption {
+            id: selector,
+            label: format!("{height}p · {}", ext.to_uppercase()),
+            height: Some(*height),
+            ext,
+            size,
+            audio_only: false,
+        });
+    }
+
+    if let Some((audio_id, audio_size, audio_ext)) = audio_hint {
+        let (ext, label) = if ffmpeg {
+            ("mp3".to_string(), "Audio · MP3".to_string())
+        } else {
+            let ext = if audio_ext.is_empty() {
+                "m4a".to_string()
+            } else {
+                audio_ext
+            };
+            (ext.clone(), format!("Audio · {}", ext.to_uppercase()))
+        };
+        options.push(VideoFormatOption {
+            id: audio_id,
+            label,
+            height: None,
+            ext,
+            size: audio_size,
+            audio_only: true,
+        });
+    }
+
+    options
+}
+
+async fn resolve_video_info(app: &AppHandle, url: &str) -> Result<VideoInfoView, String> {
+    let binary = ensure_yt_dlp(app)
+        .await
+        .map_err(|e| format!("Could not prepare the video downloader: {e}"))?;
+    let ffmpeg = ffmpeg_available(app).await;
+    let mut cmd = TokioCommand::new(&binary);
+    hide_console(&mut cmd);
+    cmd.args(["--no-warnings", "--no-playlist", "--no-color", "-J", url]);
+    let output = tokio::time::timeout(Duration::from_secs(120), cmd.output())
+        .await
+        .map_err(|_| "Timed out while reading the video information".to_string())?
+        .map_err(|e| format!("Could not run yt-dlp: {e}"))?;
+    if !output.status.success() {
+        return Err(clean_tool_error(&String::from_utf8_lossy(&output.stderr)));
+    }
+    let info: YtDlpInfo = serde_json::from_slice(&output.stdout)
+        .map_err(|e| format!("Unexpected yt-dlp output: {e}"))?;
+    let formats = build_video_formats(&info, ffmpeg);
+    let size = formats
+        .iter()
+        .filter(|format| !format.audio_only)
+        .filter_map(|format| format.size)
+        .max();
+    Ok(VideoInfoView {
+        id: info.id,
+        title: info
+            .title
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| display_name(url)),
+        size,
+        duration: info.duration,
+        thumbnail: info.thumbnail,
+        formats,
+    })
 }
 
 fn yt_dlp_total(info: &YtDlpInfo) -> u64 {
@@ -1156,12 +1421,18 @@ async fn spawn_yt_dlp(
     url: String,
     dest: PathBuf,
     filename: Option<String>,
+    format: Option<String>,
+    audio_only: bool,
 ) -> Result<(), String> {
     let binary = ensure_yt_dlp(&app)
         .await
         .map_err(|e| format!("Could not prepare the video downloader: {e}"))?;
     let ffmpeg = ffmpeg_available(&app).await;
-    let selector = yt_dlp_selector(ffmpeg);
+    let selector = if audio_only && !ffmpeg {
+        "ba[ext=m4a]/ba/b".to_string()
+    } else {
+        format.unwrap_or_else(|| yt_dlp_selector(ffmpeg).to_string())
+    };
     let started = SystemTime::now();
 
     let cancel = {
@@ -1178,7 +1449,7 @@ async fn spawn_yt_dlp(
         rec.view.error = None;
     });
 
-    let info = match yt_dlp_info(&binary, &url, selector).await {
+    let info = match yt_dlp_info(&binary, &url, &selector).await {
         Ok(info) => Some(info),
         Err(error) => {
             // Metadata can fail on sites that only resolve during the actual
@@ -1231,14 +1502,37 @@ async fn spawn_yt_dlp(
         .arg("--concurrent-fragments")
         .arg("4")
         .arg("-f")
-        .arg(selector);
-    if ffmpeg {
+        .arg(&selector);
+    if audio_only && ffmpeg {
+        cmd.arg("-x")
+            .arg("--audio-format")
+            .arg("mp3")
+            .arg("--audio-quality")
+            .arg("0");
+    } else if ffmpeg {
         cmd.arg("--merge-output-format").arg("mp4");
     }
+    // Prefer the exact name shown in the dialog (it already contains the video
+    // id marker). Otherwise fall back to yt-dlp's title/id template.
+    let output_template = filename
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(|name| {
+            let stem = Path::new(name)
+                .file_stem()
+                .and_then(|value| value.to_str())
+                .unwrap_or(name);
+            // `%` starts a template field in yt-dlp; literal percent needs `%%`.
+            let stem = stem.replace('%', "%%");
+            format!("{stem}.%(ext)s")
+        })
+        .unwrap_or_else(|| "%(title).150B [%(id)s].%(ext)s".to_string());
+
     cmd.arg("-P")
         .arg(&dest)
         .arg("-o")
-        .arg("%(title).150B [%(id)s].%(ext)s")
+        .arg(&output_template)
         .arg(&url)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -1329,7 +1623,12 @@ async fn spawn_yt_dlp(
         return Ok(());
     };
 
-    record_direct_download(&app, &path, &url, "video");
+    record_direct_download(
+        &app,
+        &path,
+        &url,
+        if audio_only { "audio" } else { "video" },
+    );
     complete_service_job(&app, &id, &[path]);
     Ok(())
 }
@@ -1388,15 +1687,31 @@ fn normalize_category(value: &str) -> Option<String> {
     }
 }
 
-async fn start_download(
-    app: &AppHandle,
+/// Everything needed to create one job. Grouped so callers stay readable and
+/// the engine entry point keeps a small signature.
+struct DownloadSpec {
     url: String,
     connections: Option<usize>,
     filename: Option<String>,
-    source: &str,
+    source: String,
     dest_dir: Option<PathBuf>,
     category: Option<String>,
-) -> Result<JobView, String> {
+    yt_format: Option<String>,
+    audio_only: bool,
+}
+
+async fn start_download(app: &AppHandle, spec: DownloadSpec) -> Result<JobView, String> {
+    let DownloadSpec {
+        url,
+        connections,
+        filename,
+        source,
+        dest_dir,
+        category,
+        yt_format,
+        audio_only,
+    } = spec;
+    let source = source.as_str();
     let url = url.trim().to_string();
     if url.is_empty() {
         return Err("Enter a URL or magnet link".into());
@@ -1513,6 +1828,8 @@ async fn start_download(
                 bg_url,
                 video_dest,
                 requested_filename,
+                yt_format,
+                audio_only,
             )
             .await
             {
@@ -1900,9 +2217,28 @@ async fn add_download(
         open_mega_picker(app, url, Some(download_dir)).await?;
         return Ok(None);
     }
-    start_download(&app, url, connections, filename, "app", None, None)
+    if is_torrent(&url) {
+        return start_download(
+            &app,
+            DownloadSpec {
+                url,
+                connections,
+                filename,
+                source: "app".into(),
+                dest_dir: None,
+                category: None,
+                yt_format: None,
+                audio_only: false,
+            },
+        )
         .await
-        .map(Some)
+        .map(Some);
+    }
+    // Everything else goes through the IDM-style prompt, which now starts the
+    // transfer automatically once the name and size are known.
+    enqueue_pending(&app, url, filename, connections, "app")
+        .await
+        .map(|_| None)
 }
 
 #[tauri::command]
@@ -1970,7 +2306,16 @@ async fn resume_job(app: AppHandle, id: String) -> Result<(), String> {
         let bg_app = app.clone();
         let bg_id = id.clone();
         tauri::async_runtime::spawn(async move {
-            if let Err(err) = spawn_yt_dlp(bg_app.clone(), bg_id.clone(), url, dest, filename).await
+            if let Err(err) = spawn_yt_dlp(
+                bg_app.clone(),
+                bg_id.clone(),
+                url,
+                dest,
+                filename,
+                None,
+                false,
+            )
+            .await
             {
                 update_job(&bg_app, &bg_id, |rec| {
                     if rec.view.state == "downloading" {
@@ -1984,6 +2329,68 @@ async fn resume_job(app: AppHandle, id: String) -> Result<(), String> {
     Ok(())
 }
 
+/// Delete the target file and every partial/sidecar this job may have written.
+/// Returns true while something is still on disk (the worker may still hold a
+/// handle on Windows, so callers retry briefly).
+fn delete_job_files_once(app: &AppHandle, record: &JobRecord) -> bool {
+    let dir = record
+        .dest_dir
+        .clone()
+        .unwrap_or_else(|| current_download_dir(app));
+    let mut bases: Vec<PathBuf> = Vec::new();
+    if let Some(path) = record.view.path.as_deref() {
+        bases.push(PathBuf::from(path));
+    }
+    if let Some(name) = record.filename.as_deref() {
+        bases.push(dir.join(name));
+    }
+    if !record.view.name.is_empty() && record.view.name != "download" {
+        bases.push(dir.join(&record.view.name));
+    }
+
+    let mut remaining = false;
+    for base in &bases {
+        let mut candidates = vec![base.clone()];
+        for suffix in [".dmstate", ".part", ".ytdl", ".temp", ".frag"] {
+            let mut name = base.as_os_str().to_os_string();
+            name.push(suffix);
+            candidates.push(PathBuf::from(name));
+        }
+        for path in candidates {
+            if path.exists() && std::fs::remove_file(&path).is_err() {
+                remaining = true;
+            }
+        }
+
+        // yt-dlp names fragments after the title plus the video id, e.g.
+        // "Title [abc].f137.mp4.part". Match the shared stem.
+        let Some(stem) = base.file_stem().and_then(|value| value.to_str()) else {
+            continue;
+        };
+        if stem.len() < 8 {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
+                continue;
+            };
+            let lower = name.to_ascii_lowercase();
+            let partial = lower.ends_with(".part")
+                || lower.ends_with(".ytdl")
+                || lower.ends_with(".temp")
+                || lower.ends_with(".frag");
+            if partial && name.starts_with(stem) && std::fs::remove_file(&path).is_err() {
+                remaining = true;
+            }
+        }
+    }
+    remaining
+}
+
 #[tauri::command]
 async fn remove_job(app: AppHandle, id: String, delete_files: Option<bool>) -> Result<(), String> {
     let record = {
@@ -1993,13 +2400,26 @@ async fn remove_job(app: AppHandle, id: String, delete_files: Option<bool>) -> R
     };
 
     if let Some(record) = record {
-        if let Some(cancel) = record.cancel {
+        let delete = delete_files.unwrap_or(false);
+        if let Some(cancel) = &record.cancel {
             cancel.cancel();
         }
-        if let Some(torrent) = record.torrent {
-            let _ = torrent.remove(delete_files.unwrap_or(false)).await;
+        if let Some(torrent) = &record.torrent {
+            let _ = torrent.remove(delete).await;
         }
         let _ = app.emit("job-removed", id);
+        if delete {
+            // The worker saves its resume sidecar only after it notices the
+            // cancellation, so sweep for a few seconds instead of stopping at
+            // the first moment the folder looks clean.
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                for _ in 0..26 {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    delete_job_files_once(&app, &record);
+                }
+            });
+        }
     }
     Ok(())
 }
@@ -2870,11 +3290,34 @@ fn set_browser_home(app: AppHandle, url: String) -> Result<Settings, String> {
 
 /* ---------- IDM-style download confirmation ---------- */
 
+fn pending_target(item: &PendingDownload) -> Option<PathBuf> {
+    let name = item.filename.as_deref()?.trim();
+    if name.is_empty() {
+        None
+    } else {
+        Some(item.dest_dir.join(name))
+    }
+}
+
 fn pending_view(app: &AppHandle) -> Option<PendingView> {
     let st = app.state::<AppState>();
     let queue = st.pending.lock().unwrap_or_else(|e| e.into_inner());
     let total = queue.len();
     let first = queue.front()?;
+    let target_exists = pending_target(first)
+        .map(|path| path.exists())
+        .unwrap_or(false);
+    let unique_name = first
+        .filename
+        .as_deref()
+        .map(|name| {
+            dm_engine::util::unique_path(&first.dest_dir, name)
+                .file_name()
+                .and_then(|value| value.to_str())
+                .unwrap_or(name)
+                .to_string()
+        })
+        .unwrap_or_default();
     Some(PendingView {
         id: first.id.clone(),
         url: first.url.clone(),
@@ -2885,11 +3328,48 @@ fn pending_view(app: &AppHandle) -> Option<PendingView> {
         source: first.source.clone(),
         index: 1,
         total,
+        video: first.video,
+        formats: first.formats.clone(),
+        job_id: first.job_id.clone(),
+        state: first.state.clone(),
+        size: first.size,
+        downloaded: first.downloaded,
+        speed_bps: first.speed_bps,
+        eta_secs: first.eta_secs,
+        path: first.path.clone(),
+        error: first.error.clone(),
+        target_exists,
+        unique_name,
     })
 }
 
-/// Queue a download and show the IDM-style confirmation dialog. The engine is
-/// only started after the user presses Start Download.
+fn pending_by_id(app: &AppHandle, id: &str) -> Option<PendingDownload> {
+    let st = app.state::<AppState>();
+    let queue = st.pending.lock().unwrap_or_else(|e| e.into_inner());
+    queue.iter().find(|item| item.id == id).cloned()
+}
+
+fn update_pending<F: FnOnce(&mut PendingDownload)>(app: &AppHandle, id: &str, edit: F) {
+    let changed = {
+        let st = app.state::<AppState>();
+        let mut queue = st.pending.lock().unwrap_or_else(|e| e.into_inner());
+        match queue.iter_mut().find(|item| item.id == id) {
+            Some(item) => {
+                edit(item);
+                true
+            }
+            None => false,
+        }
+    };
+    if changed {
+        if let Some(view) = pending_view(app) {
+            let _ = app.emit("pending-update", view);
+        }
+    }
+}
+
+/// Queue a download and show the IDM-style dialog. Direct files start as soon
+/// as their real name and size are known; video pages wait for a quality pick.
 async fn enqueue_pending(
     app: &AppHandle,
     url: String,
@@ -2926,11 +3406,32 @@ async fn enqueue_pending(
         }
     }
 
-    let filename = filename
+    let video = is_video_page_url(&resolved_url);
+    let mut filename = filename
         .as_deref()
         .map(dm_engine::util::sanitize_filename)
         .filter(|name| !name.is_empty() && name != "download");
-    let category = category_for_url(&resolved_url, filename.as_deref());
+    if filename.is_none() && !video {
+        filename = tauri::Url::parse(&resolved_url)
+            .ok()
+            .and_then(|parsed| dm_engine::util::filename_from_url(&parsed))
+            .filter(|name| {
+                Path::new(name)
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .map(|ext| (1..=12).contains(&ext.len()))
+                    .unwrap_or(false)
+            });
+    }
+    if video {
+        // The real title arrives from yt-dlp a moment later.
+        filename = None;
+    }
+    let category = if video {
+        "video".to_string()
+    } else {
+        category_for_url(&resolved_url, filename.as_deref())
+    };
     let id = {
         let st = app.state::<AppState>();
         st.pending_seq.fetch_add(1, Ordering::SeqCst).to_string()
@@ -2940,19 +3441,319 @@ async fn enqueue_pending(
         let st = app.state::<AppState>();
         let mut queue = st.pending.lock().unwrap_or_else(|e| e.into_inner());
         queue.push_back(PendingDownload {
-            id,
+            id: id.clone(),
             url: resolved_url,
             filename,
             connections,
             source: source.to_string(),
             dest_dir: current_download_dir(app),
             category,
+            video,
+            formats: Vec::new(),
+            job_id: None,
+            state: "queued".to_string(),
+            size: None,
+            downloaded: 0,
+            speed_bps: 0.0,
+            eta_secs: None,
+            path: None,
+            error: None,
+            allow_duplicate: false,
+            prepared: false,
         });
     }
 
     let view = pending_view(app).ok_or_else(|| "Could not queue the download".to_string())?;
     show_prompt(app);
+    maybe_prepare_front(app);
     Ok(view)
+}
+
+/// Resolve the front item's name/size/qualities, then either start it or show
+/// the quality/duplicate choice.
+fn maybe_prepare_front(app: &AppHandle) {
+    let id = {
+        let st = app.state::<AppState>();
+        let mut queue = st.pending.lock().unwrap_or_else(|e| e.into_inner());
+        match queue.front_mut() {
+            Some(item) if !item.prepared && item.state == "queued" => {
+                item.prepared = true;
+                item.state = "preparing".to_string();
+                Some(item.id.clone())
+            }
+            _ => None,
+        }
+    };
+    let Some(id) = id else {
+        return;
+    };
+    if let Some(view) = pending_view(app) {
+        let _ = app.emit("pending-update", view);
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        prepare_pending(app, id).await;
+    });
+}
+
+async fn prepare_pending(app: AppHandle, id: String) {
+    let Some(item) = pending_by_id(&app, &id) else {
+        return;
+    };
+
+    if item.video {
+        match resolve_video_info(&app, &item.url).await {
+            Ok(info) => {
+                let ext = info
+                    .formats
+                    .iter()
+                    .find(|format| !format.audio_only)
+                    .map(|format| format.ext.clone())
+                    .unwrap_or_else(|| "mp4".into());
+                let marker = info
+                    .id
+                    .as_deref()
+                    .map(|value| format!(" [{value}]"))
+                    .unwrap_or_default();
+                let name =
+                    dm_engine::util::sanitize_filename(&format!("{}{marker}.{ext}", info.title));
+                let size = info.size;
+                let has_target = item.dest_dir.join(&name).exists();
+                update_pending(&app, &id, |pending| {
+                    pending.filename = Some(name);
+                    pending.size = size;
+                    pending.formats = info.formats;
+                    pending.state = if has_target {
+                        "duplicate".to_string()
+                    } else {
+                        "ready".to_string()
+                    };
+                    pending.error = None;
+                });
+            }
+            Err(err) => update_pending(&app, &id, |pending| {
+                pending.state = "error".to_string();
+                pending.error = Some(err);
+            }),
+        }
+        return;
+    }
+
+    let engine = {
+        let st = app.state::<AppState>();
+        st.engine.clone()
+    };
+    let probe = tokio::time::timeout(
+        Duration::from_secs(25),
+        dm_engine::probe::probe(&engine.client, &item.url),
+    )
+    .await;
+    match probe {
+        Ok(Ok(info)) => {
+            let html = info
+                .content_type
+                .as_deref()
+                .map(|value| value.to_ascii_lowercase().starts_with("text/html"))
+                .unwrap_or(false);
+            let named_html = |name: &str| {
+                let lower = name.to_ascii_lowercase();
+                lower.ends_with(".html") || lower.ends_with(".htm") || lower.ends_with(".xhtml")
+            };
+            let mut name = info
+                .filename
+                .clone()
+                .or_else(|| item.filename.clone())
+                .or_else(|| dm_engine::util::filename_from_url(&info.url))
+                .unwrap_or_else(|| display_name(&item.url));
+            if html && !named_html(&name) {
+                update_pending(&app, &id, |pending| {
+                    pending.state = "error".to_string();
+                    pending.error = Some(
+                        "The server returned a web page (HTML), not a downloadable file".into(),
+                    );
+                });
+                return;
+            }
+            if Path::new(&name).extension().is_none() {
+                if let Some(ext) =
+                    dm_engine::util::extension_for_content_type(info.content_type.as_deref())
+                {
+                    name = format!("{name}.{ext}");
+                }
+            }
+            let category = category_for_url(&item.url, Some(&name));
+            let size = info.total;
+            let has_target = item.dest_dir.join(&name).exists();
+            update_pending(&app, &id, |pending| {
+                pending.filename = Some(name);
+                pending.category = category;
+                pending.size = size;
+                pending.error = None;
+                pending.state = if has_target && !pending.allow_duplicate {
+                    "duplicate".to_string()
+                } else {
+                    "ready".to_string()
+                };
+            });
+            if let Some(current) = pending_by_id(&app, &id) {
+                if current.state == "ready" {
+                    start_pending_job(&app, &id, None, false).await;
+                }
+            }
+        }
+        Ok(Err(_)) | Err(_) => {
+            // A failed probe is not fatal: many servers reject ranged requests
+            // or need a normal GET. Start the real transfer with the best name
+            // we have and let the engine report any real error.
+            let name = item
+                .filename
+                .clone()
+                .or_else(|| {
+                    tauri::Url::parse(&item.url)
+                        .ok()
+                        .and_then(|parsed| dm_engine::util::filename_from_url(&parsed))
+                })
+                .unwrap_or_else(|| display_name(&item.url));
+            let category = category_for_url(&item.url, Some(&name));
+            let has_target = item.dest_dir.join(&name).exists();
+            update_pending(&app, &id, |pending| {
+                pending.filename = Some(name);
+                pending.category = category;
+                pending.error = None;
+                pending.state = if has_target && !pending.allow_duplicate {
+                    "duplicate".to_string()
+                } else {
+                    "ready".to_string()
+                };
+            });
+            if let Some(current) = pending_by_id(&app, &id) {
+                if current.state == "ready" {
+                    start_pending_job(&app, &id, None, false).await;
+                }
+            }
+        }
+    }
+}
+
+async fn start_pending_job(app: &AppHandle, id: &str, format: Option<String>, audio_only: bool) {
+    let Some(mut item) = pending_by_id(app, id) else {
+        return;
+    };
+    if item.job_id.is_some() {
+        return;
+    }
+
+    // A duplicate name is resolved to `name (1).ext` before the transfer
+    // starts, so both the engine and the dialog agree on the final file.
+    if let Some(name) = item.filename.clone() {
+        if item.dest_dir.join(&name).exists() {
+            let unique = dm_engine::util::unique_path(&item.dest_dir, &name);
+            if let Some(unique_name) = unique.file_name().and_then(|value| value.to_str()) {
+                let unique_name = unique_name.to_string();
+                if unique_name != name {
+                    update_pending(app, id, |pending| {
+                        pending.filename = Some(unique_name.clone());
+                    });
+                    item.filename = Some(unique_name);
+                }
+            }
+        }
+    }
+
+    update_pending(app, id, |pending| {
+        pending.state = "downloading".to_string();
+        pending.error = None;
+    });
+    let result = start_download(
+        app,
+        DownloadSpec {
+            url: item.url.clone(),
+            connections: item.connections,
+            filename: item.filename.clone(),
+            source: item.source.clone(),
+            dest_dir: Some(item.dest_dir.clone()),
+            category: Some(item.category.clone()),
+            yt_format: format,
+            audio_only,
+        },
+    )
+    .await;
+    match result {
+        Ok(view) => {
+            let job_id = view.id.clone();
+            // If the dialog was dismissed while the job was being created,
+            // undo it instead of leaving an orphan transfer running.
+            if pending_by_id(app, id).is_none() {
+                let app = app.clone();
+                let job_id = job_id.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = remove_job(app, job_id, Some(true)).await;
+                });
+                return;
+            }
+            update_pending(app, id, |pending| {
+                pending.job_id = Some(job_id.clone());
+                pending.state = "downloading".to_string();
+            });
+            watch_pending_job(app.clone(), id.to_string(), job_id);
+        }
+        Err(err) => update_pending(app, id, |pending| {
+            pending.state = "error".to_string();
+            pending.error = Some(err);
+        }),
+    }
+}
+
+/// Mirror a running job's state into its pending row so the dialog can show
+/// live progress and finish on its own.
+fn watch_pending_job(app: AppHandle, pending_id: String, job_id: String) {
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(450)).await;
+            let state = {
+                let st = app.state::<AppState>();
+                let jobs = st.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                jobs.get(&job_id).map(|record| {
+                    (
+                        record.view.state.clone(),
+                        record.view.error.clone(),
+                        record.view.name.clone(),
+                        record.view.total,
+                        record.view.downloaded,
+                        record.view.speed_bps,
+                        record.view.eta_secs,
+                        record.view.path.clone(),
+                    )
+                })
+            };
+            let Some((state, error, name, total, downloaded, speed, eta, path)) = state else {
+                break;
+            };
+            update_pending(&app, &pending_id, |pending| {
+                pending.state = state.clone();
+                pending.error = error.clone();
+                pending.downloaded = downloaded;
+                pending.speed_bps = speed;
+                pending.eta_secs = eta;
+                if path.is_some() {
+                    pending.path = path.clone();
+                }
+                // Only adopt the worker's name once it has finished; mid-flight
+                // it may be a bare title without the chosen format/extension.
+                if state == "completed" && !name.is_empty() && !name.starts_with("watch") {
+                    pending.filename = Some(name);
+                }
+                if total > 0 {
+                    pending.size = Some(total);
+                } else if downloaded > 0 {
+                    pending.size = Some(downloaded);
+                }
+            });
+            if matches!(state.as_str(), "completed" | "error") {
+                break;
+            }
+        }
+    });
 }
 
 fn show_prompt(app: &AppHandle) {
@@ -2984,7 +3785,7 @@ fn ensure_prompt_window(app: &AppHandle) -> Result<(), String> {
         WebviewUrl::App("prompt.html".into()),
     )
     .title("Download")
-    .inner_size(568.0, 452.0)
+    .inner_size(604.0, 590.0)
     .resizable(false)
     .minimizable(false)
     .maximizable(false)
@@ -3005,7 +3806,8 @@ fn ensure_prompt_window(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-/// Show the next pending item, or hide the dialog when the queue is empty.
+/// Show the next pending item and prepare it, or hide the dialog when the
+/// queue is empty.
 fn advance_pending(app: &AppHandle) -> Option<PendingView> {
     let view = pending_view(app);
     let _ = app.emit("pending-update", view.clone());
@@ -3020,24 +3822,35 @@ fn advance_pending(app: &AppHandle) -> Option<PendingView> {
             }
         }
     }
+    maybe_prepare_front(app);
     view
 }
 
 fn cancel_pending_internal(app: &AppHandle, id: Option<&str>) -> Option<PendingView> {
-    {
+    let removed = {
         let st = app.state::<AppState>();
         let mut queue = st.pending.lock().unwrap_or_else(|e| e.into_inner());
         match id {
-            Some(id) => {
-                if let Some(index) = queue.iter().position(|item| item.id == id) {
-                    queue.remove(index);
-                }
-            }
-            None => {
-                queue.pop_front();
-            }
+            Some(id) => queue
+                .iter()
+                .position(|item| item.id == id)
+                .and_then(|index| queue.remove(index)),
+            None => queue.pop_front(),
+        }
+    };
+
+    if let Some(item) = removed {
+        if let Some(job_id) = item.job_id {
+            // Cancel and delete the partial transfer when the user dismisses a
+            // running download. Completed files are left alone.
+            let delete = item.state != "completed";
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = remove_job(app, job_id, Some(delete)).await;
+            });
         }
     }
+
     advance_pending(app)
 }
 
@@ -3047,28 +3860,51 @@ fn get_pending(app: AppHandle) -> Option<PendingView> {
 }
 
 #[tauri::command]
+async fn get_video_formats(app: AppHandle, url: String) -> Result<VideoInfoView, String> {
+    resolve_video_info(&app, &url).await
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConfirmPendingRequest {
+    id: String,
+    #[serde(default)]
+    dest_dir: Option<String>,
+    #[serde(default)]
+    filename: Option<String>,
+    #[serde(default)]
+    category: Option<String>,
+    #[serde(default)]
+    format: Option<String>,
+    #[serde(default)]
+    audio_only: Option<bool>,
+    #[serde(default)]
+    allow_duplicate: Option<bool>,
+}
+
+#[tauri::command]
 async fn confirm_pending(
     app: AppHandle,
-    id: String,
-    dest_dir: String,
-    filename: Option<String>,
-    category: Option<String>,
+    request: ConfirmPendingRequest,
 ) -> Result<Option<PendingView>, String> {
-    let pending = {
-        let st = app.state::<AppState>();
-        let queue = st.pending.lock().unwrap_or_else(|e| e.into_inner());
-        queue
-            .iter()
-            .find(|item| item.id == id)
-            .cloned()
-            .ok_or_else(|| "This download is no longer waiting".to_string())?
-    };
+    let ConfirmPendingRequest {
+        id,
+        dest_dir,
+        filename,
+        category,
+        format,
+        audio_only,
+        allow_duplicate,
+    } = request;
+    let pending =
+        pending_by_id(&app, &id).ok_or_else(|| "This download is no longer waiting".to_string())?;
 
-    let trimmed = dest_dir.trim();
-    if trimmed.is_empty() {
-        return Err("Choose a download folder first".into());
-    }
-    let dir = PathBuf::from(trimmed);
+    let dir = dest_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| pending.dest_dir.clone());
     std::fs::create_dir_all(&dir).map_err(|e| format!("Cannot create that folder: {e}"))?;
     let probe = dir.join(format!(".dm-write-test-{}", std::process::id()));
     std::fs::write(&probe, b"").map_err(|e| format!("That folder is not writable: {e}"))?;
@@ -3079,18 +3915,46 @@ async fn confirm_pending(
         .map(dm_engine::util::sanitize_filename)
         .filter(|name| !name.is_empty() && name != "download");
     let final_name = edited.or_else(|| pending.filename.clone());
+    let category = category
+        .and_then(|value| normalize_category(&value))
+        .or_else(|| Some(pending.category.clone()));
+    let target_exists = final_name
+        .as_deref()
+        .map(|name| dir.join(name).exists())
+        .unwrap_or(false);
+    let allow = allow_duplicate.unwrap_or(false) || pending.allow_duplicate;
 
-    start_download(
-        &app,
-        pending.url,
-        pending.connections,
-        final_name,
-        &pending.source,
-        Some(dir),
-        category.or_else(|| Some(pending.category.clone())),
-    )
-    .await?;
+    if target_exists && !allow {
+        update_pending(&app, &id, |item| {
+            item.dest_dir = dir;
+            item.filename = final_name;
+            if let Some(category) = category {
+                item.category = category;
+            }
+            item.state = "duplicate".to_string();
+            item.error = None;
+            item.allow_duplicate = false;
+        });
+        return Ok(pending_view(&app));
+    }
 
+    update_pending(&app, &id, |item| {
+        item.dest_dir = dir;
+        item.filename = final_name;
+        if let Some(category) = category {
+            item.category = category;
+        }
+        item.allow_duplicate = true;
+        item.state = "downloading".to_string();
+        item.error = None;
+    });
+    start_pending_job(&app, &id, format, audio_only.unwrap_or(false)).await;
+    Ok(pending_view(&app))
+}
+
+/// Dismiss a finished prompt and move on to the next queued download.
+#[tauri::command]
+fn complete_pending(app: AppHandle, id: String) -> Option<PendingView> {
     {
         let st = app.state::<AppState>();
         let mut queue = st.pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -3098,12 +3962,13 @@ async fn confirm_pending(
             queue.remove(index);
         }
     }
-    Ok(advance_pending(&app))
+    advance_pending(&app)
 }
 
 #[tauri::command]
 fn cancel_pending(app: AppHandle, id: Option<String>) -> Option<PendingView> {
-    cancel_pending_internal(&app, id.as_deref())
+    let target = id.or_else(|| pending_view(&app).map(|view| view.id));
+    cancel_pending_internal(&app, target.as_deref())
 }
 
 async fn bridge_health() -> &'static str {
@@ -4218,7 +5083,9 @@ fn main() {
             browser_go_home,
             set_browser_home,
             get_pending,
+            get_video_formats,
             confirm_pending,
+            complete_pending,
             cancel_pending,
             get_telegram_media,
             download_telegram_files,

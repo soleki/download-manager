@@ -18,13 +18,24 @@
           </svg>
         </div>
         <div class="titles">
-          <h1>Start download?</h1>
+          <h1 id="title">Start download?</h1>
           <p id="source">Download Manager</p>
         </div>
         <span id="counter" class="counter" hidden></span>
       </header>
 
       <form id="form" class="fields" autocomplete="off">
+        <div class="meta-row">
+          <span id="size" class="chip" hidden></span>
+          <span id="kind" class="chip" hidden></span>
+          <span id="state-chip" class="chip state" hidden></span>
+        </div>
+
+        <div class="field" id="quality-field" hidden>
+          <label for="quality">Quality</label>
+          <select id="quality"></select>
+        </div>
+
         <div class="field">
           <label for="filename">File name</label>
           <input
@@ -61,6 +72,39 @@
             <button id="browse" class="ghost" type="button">Browse…</button>
           </div>
         </div>
+
+        <div id="duplicate" class="notice warn" hidden>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+            stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 9v4" />
+            <path d="M12 17h.01" />
+            <path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z" />
+          </svg>
+          <div>
+            <strong>This file already exists</strong>
+            <p id="duplicate-text"></p>
+          </div>
+        </div>
+
+        <div id="progress" class="progress" hidden>
+          <div class="progress-head">
+            <span id="progress-state">Downloading…</span>
+            <span id="progress-percent">0%</span>
+          </div>
+          <div class="bar"><div id="progress-fill" class="fill"></div></div>
+          <div class="progress-sub">
+            <span id="progress-bytes">0 B</span>
+            <span id="progress-speed"></span>
+          </div>
+        </div>
+
+        <p id="done" class="notice ok" hidden>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+            stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M20 6 9 17l-5-5" />
+          </svg>
+          <span id="done-text">Download complete</span>
+        </p>
 
         <p id="error" class="error" hidden></p>
       </form>
