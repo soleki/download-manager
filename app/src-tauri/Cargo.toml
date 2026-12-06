@@ -19,6 +19,7 @@ reqwest = { workspace = true }
 axum = "0.8"
 tower-http = { version = "0.6", features = ["cors"] }
 tauri-plugin-dialog = "2"
+tauri-plugin-single-instance = "2"
 dm-engine = { path = "../../crates/dm-engine" }
 dm-torrent = { path = "../../crates/dm-torrent" }
 dm-telegram = { path = "../../crates/dm-telegram" }
@@ -26,7 +27,7 @@ dm-mega = { path = "../../crates/dm-mega" }
 
 [target.'cfg(windows)'.dependencies]
 webview2-com = "0.39"
-windows = { version = "0.62", features = ["Win32_System_Com", "Win32_Storage_FileSystem", "Win32_Foundation", "Win32_System_Threading"] }
+windows = { version = "0.62", features = ["Win32_System_Com", "Win32_Storage_FileSystem", "Win32_Foundation", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
 
 [features]
 custom-protocol = ["tauri/custom-protocol"]

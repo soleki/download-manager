@@ -4034,8 +4034,72 @@ struct MegaContentResponse {
     folders: Vec<MegaFile>,
 }
 
+/// Release builds use the Windows GUI subsystem, so a startup failure has no
+/// console to print to: the process just flashes and vanishes. Keep a log and
+/// surface fatal errors in a dialog instead.
+fn crash_log_path() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").map(|dir| {
+        PathBuf::from(dir)
+            .join("com.downloadmanager.desktop")
+            .join("crash.log")
+    })
+}
+
+fn write_crash_log(message: &str) {
+    eprintln!("{message}");
+    let Some(path) = crash_log_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or_default();
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        use std::io::Write as _;
+        let _ = writeln!(file, "[unix {stamp}] {message}");
+    }
+}
+
+fn report_startup_failure(message: &str) {
+    write_crash_log(message);
+    #[cfg(windows)]
+    unsafe {
+        use windows::core::HSTRING;
+        use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+        let text = HSTRING::from(message);
+        let caption = HSTRING::from("Download Manager");
+        MessageBoxW(None, &text, &caption, MB_ICONERROR | MB_OK);
+    }
+}
+
+/// A second launch (for example double-clicking the exe while it is already
+/// open) should focus the existing window instead of starting a duplicate.
+fn focus_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
 fn main() {
+    let previous_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        write_crash_log(&format!("panic: {info}"));
+        previous_hook(info);
+    }));
+
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            focus_main_window(app);
+        }))
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let default_dir = app
@@ -4175,7 +4239,14 @@ fn main() {
             close_picker
         ])
         .run(tauri::generate_context!())
-        .expect("error while running the download manager");
+        .unwrap_or_else(|err| {
+            report_startup_failure(&format!(
+                "Download Manager could not start:\n{err}\n\nDetails were written to:\n{}",
+                crash_log_path()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|| "the console".into())
+            ));
+        });
 }
 
 #[cfg(test)]
