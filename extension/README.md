@@ -26,7 +26,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Zip
 Output lands in `dist/chromium` and `dist/firefox`.
 
 The build copies `background.js`, `popup.*`, the chosen manifest, and
-`icons/*.png` into each folder. Icons are copied from `app/src-tauri/icons`.
+`extension/icons/*.png` into each folder. `-Zip` also writes
+`dist/download-manager-chromium.zip` and `dist/download-manager-firefox.zip`.
 
 ## Install (unpacked)
 
@@ -46,14 +47,37 @@ Start the Desktop app first — the extension talks to `http://127.0.0.1:6801`
 
 ### Firefox / LibreWolf / Waterfox
 
-1. Open `about:debugging#/runtime/this-firefox`.
-2. Click **Load Temporary Add-on…**.
-3. Select `extension/dist/firefox/manifest.json`.
+The packaged file is `extension/dist/download-manager-firefox.zip`. The
+unpacked build is `extension/dist/firefox`.
 
-Temporary add-ons are removed when Firefox closes. For a permanent install,
-the build must be signed by Mozilla (via `web-ext sign` or AMO) or loaded in a
-Firefox build with signing disabled (Developer Edition / Nightly with
-`xpinstall.signatures.required = false`).
+**Temporary install (works in release Firefox):**
+
+1. Start the desktop app so the local bridge is listening.
+2. In Firefox, open `about:debugging#/runtime/this-firefox`.
+3. Click **Load Temporary Add-on…**.
+4. Select `D:\Download manager\extension\dist\firefox\manifest.json`
+   (or any file inside that folder).
+5. When Firefox asks for permissions, click **Allow**. The toolbar icon appears.
+6. Optional: pin it via the extensions puzzle-piece menu.
+
+Temporary add-ons are removed when Firefox closes. Repeat the steps after a
+restart, or use a permanent install below.
+
+**Permanent install:**
+
+- Mozilla signs extensions. Submit `download-manager-firefox.zip` to
+  [addons.mozilla.org](https://addons.mozilla.org/developers/) (AMO), or sign it
+  locally with
+  `npx web-ext sign --source-dir extension/dist/firefox --api-key ... --api-secret ...`.
+  Then open the signed `.xpi` in Firefox.
+- For local use without signing, install
+  [Firefox Developer Edition](https://www.mozilla.org/firefox/developer/) or
+  Nightly, open `about:config`, set
+  `xpinstall.signatures.required` to `false`, then drag the zip/XPI into a
+  Firefox window. Release Firefox ignores that setting.
+
+Firefox requires `browser_specific_settings.gecko.id`; this build uses
+`download-manager@local`, so keep it unchanged when re-signing.
 
 ## Using it
 

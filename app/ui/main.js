@@ -25,6 +25,36 @@ const els = {
   countDone: document.getElementById("count-done"),
   totalSpeed: document.getElementById("total-speed"),
   browse: document.getElementById("browse"),
+  telegramAccount: document.getElementById("telegram-account"),
+  telegramAccountLabel: document.getElementById("telegram-account-label"),
+  tgModal: document.getElementById("tg-modal"),
+  tgClose: document.getElementById("tg-close"),
+  tgStatus: document.getElementById("tg-status"),
+  tgSignedIn: document.getElementById("tg-signed-in"),
+  tgAvatar: document.getElementById("tg-avatar"),
+  tgName: document.getElementById("tg-name"),
+  tgUsername: document.getElementById("tg-username"),
+  tgLogout: document.getElementById("tg-logout"),
+  tgLogin: document.getElementById("tg-login"),
+  tgNamespace: document.getElementById("tg-namespace"),
+  tgMethods: [...document.querySelectorAll(".tg-method")],
+  tgCodeFields: document.getElementById("tg-code-fields"),
+  tgPhone: document.getElementById("tg-phone"),
+  tgCodeStart: document.getElementById("tg-code-start"),
+  tgDesktopFields: document.getElementById("tg-desktop-fields"),
+  tgDesktopPath: document.getElementById("tg-desktop-path"),
+  tgDesktopBrowse: document.getElementById("tg-desktop-browse"),
+  tgDesktopPasscode: document.getElementById("tg-desktop-passcode"),
+  tgDesktopStart: document.getElementById("tg-desktop-start"),
+  tgRunning: document.getElementById("tg-running"),
+  tgRunningLabel: document.getElementById("tg-running-label"),
+  tgOutput: document.getElementById("tg-output"),
+  tgCodeSubmit: document.getElementById("tg-code-submit"),
+  tgCode: document.getElementById("tg-code"),
+  tgSubmit: document.getElementById("tg-submit"),
+  tgQrHint: document.getElementById("tg-qr-hint"),
+  tgCancel: document.getElementById("tg-cancel"),
+  tgError: document.getElementById("tg-error"),
   toast: document.getElementById("toast"),
 };
 
@@ -865,6 +895,324 @@ els.history.addEventListener("dblclick", async (event) => {
   }
 });
 
+/* ---------- Telegram account ---------- */
+
+let tgSession = null;
+let tgQrTimer = null;
+let tgMethod = "";
+let tgStarting = false;
+let tgPendingEvents = [];
+
+function setTgError(message) {
+  els.tgError.textContent = message || "";
+  els.tgError.hidden = !message;
+}
+
+function setTgRunning(running) {
+  els.tgRunning.hidden = !running;
+  for (const button of els.tgMethods) button.disabled = running;
+  if (!running) {
+    els.tgCodeSubmit.hidden = true;
+    els.tgQrHint.hidden = true;
+  }
+}
+
+function stopTgQrTimer() {
+  if (tgQrTimer) {
+    clearInterval(tgQrTimer);
+    tgQrTimer = null;
+  }
+}
+
+function appendTgOutput(text) {
+  let clean = String(text || "").replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "");
+  const marker = "Scan this QR code with Telegram mobile app:";
+  const markerAt = clean.lastIndexOf(marker);
+  if (markerAt >= 0) {
+    clean = clean.slice(markerAt);
+    els.tgOutput.textContent = "";
+  }
+  els.tgOutput.textContent = (els.tgOutput.textContent + clean).slice(-30000);
+  els.tgOutput.scrollTop = els.tgOutput.scrollHeight;
+}
+
+function resetTgMethod() {
+  tgMethod = "";
+  for (const button of els.tgMethods) button.dataset.active = "false";
+  els.tgCodeFields.hidden = true;
+  els.tgDesktopFields.hidden = true;
+  setTgError("");
+}
+
+async function refreshTelegramStatus() {
+  try {
+    const status = await invoke("get_telegram_auth_status");
+    if (status?.namespace) els.tgNamespace.value = status.namespace;
+
+    if (status?.error) {
+      els.tgStatus.textContent = `Telegram unavailable: ${status.error}`;
+      els.tgSignedIn.hidden = true;
+      els.telegramAccountLabel.textContent = "Telegram";
+      return;
+    }
+
+    if (status?.isLoggedIn) {
+      const name =
+        status.firstName || status.username || `User ${status.userId || ""}`.trim() || "Telegram";
+      els.tgSignedIn.hidden = false;
+      els.tgName.textContent = name;
+      els.tgAvatar.textContent = (name[0] || "T").toUpperCase();
+      els.tgUsername.textContent = status.username
+        ? `@${status.username}`
+        : status.userId
+          ? `User ${status.userId}`
+          : "Signed in";
+      els.tgStatus.textContent = `Signed in${status.namespace ? ` · ${status.namespace}` : ""}`;
+      els.telegramAccountLabel.textContent = name.length > 14 ? "Telegram" : name;
+    } else {
+      els.tgSignedIn.hidden = true;
+      els.tgStatus.textContent = status?.namespace
+        ? `Not signed in · ${status.namespace}`
+        : "Not signed in";
+      els.telegramAccountLabel.textContent = "Telegram";
+    }
+  } catch (err) {
+    els.tgStatus.textContent = `Could not check Telegram: ${errorText(err)}`;
+    els.tgSignedIn.hidden = true;
+    els.telegramAccountLabel.textContent = "Telegram";
+  }
+}
+
+async function openTelegramModal() {
+  els.tgModal.hidden = false;
+  resetTgMethod();
+  setTgRunning(false);
+  els.tgOutput.textContent = "";
+  await refreshTelegramStatus();
+}
+
+function closeTelegramModal() {
+  els.tgModal.hidden = true;
+  tgPendingEvents = [];
+  tgStarting = false;
+  if (tgSession != null) cancelTelegramLogin();
+}
+
+async function startTelegramLogin(method) {
+  tgMethod = method;
+  resetTgMethod();
+  tgMethod = method;
+  for (const button of els.tgMethods) {
+    button.dataset.active = String(button.dataset.method === method);
+  }
+  setTgError("");
+
+  const args = {
+    method,
+    namespace: els.tgNamespace.value.trim() || "default",
+  };
+
+  if (method === "code") {
+    const phone = els.tgPhone.value.trim();
+    if (!phone) {
+      setTgError("Enter your phone number in international format first.");
+      els.tgPhone.focus();
+      return;
+    }
+    args.phone = phone;
+  }
+
+  if (method === "desktop") {
+    const path = els.tgDesktopPath.value.trim();
+    if (!path) {
+      setTgError("Choose your Telegram Desktop / tdata folder first.");
+      els.tgDesktopPath.focus();
+      return;
+    }
+    args.desktop = path;
+    args.passcode = els.tgDesktopPasscode.value;
+  }
+
+  els.tgOutput.textContent = "";
+  els.tgRunningLabel.textContent =
+    method === "qr"
+      ? "Waiting for the QR code…"
+      : method === "code"
+        ? "Waiting for the login code…"
+        : "Importing the Telegram Desktop session…";
+  els.tgCodeSubmit.hidden = method !== "code";
+  els.tgQrHint.hidden = method !== "qr";
+  setTgRunning(true);
+
+  tgStarting = true;
+  tgPendingEvents = [];
+  try {
+    tgSession = await invoke("telegram_login_start", args);
+    tgStarting = false;
+    if (method === "qr") {
+      stopTgQrTimer();
+      tgQrTimer = setInterval(() => {
+        if (tgSession == null) return;
+        invoke("telegram_login_input", { session: tgSession, value: "" }).catch(() => {});
+      }, 2500);
+    }
+    // tdln can print its first prompt before the invoke resolves. Replay those
+    // events now that the session id is known.
+    const queued = tgPendingEvents;
+    tgPendingEvents = [];
+    for (const event of queued) {
+      if (event.payload?.session === tgSession) handleTelegramLoginEvent(event);
+    }
+  } catch (err) {
+    tgStarting = false;
+    tgPendingEvents = [];
+    tgSession = null;
+    setTgRunning(false);
+    setTgError(errorText(err));
+  }
+}
+
+async function submitTelegramCode() {
+  if (tgSession == null) return;
+  const value = els.tgCode.value.trim();
+  if (!value) {
+    setTgError("Enter the code Telegram sent you, or your 2FA password.");
+    els.tgCode.focus();
+    return;
+  }
+  try {
+    await invoke("telegram_login_input", { session: tgSession, value });
+    els.tgCode.value = "";
+    setTgError("");
+    els.tgRunningLabel.textContent = "Verifying with Telegram…";
+  } catch (err) {
+    setTgError(errorText(err));
+  }
+}
+
+async function cancelTelegramLogin() {
+  if (tgSession == null) return;
+  const session = tgSession;
+  tgSession = null;
+  stopTgQrTimer();
+  try {
+    await invoke("telegram_login_cancel", { session });
+  } catch {
+    // The process may have exited already.
+  }
+  setTgRunning(false);
+}
+
+async function logoutTelegram() {
+  try {
+    await invoke("telegram_logout", {
+      namespace: els.tgNamespace.value.trim() || "default",
+    });
+    toast("Logged out of Telegram", "ok");
+    await refreshTelegramStatus();
+  } catch (err) {
+    setTgError(errorText(err));
+  }
+}
+
+els.telegramAccount.addEventListener("click", openTelegramModal);
+els.tgClose.addEventListener("click", closeTelegramModal);
+els.tgModal.addEventListener("click", (event) => {
+  if (event.target === els.tgModal) closeTelegramModal();
+});
+els.tgLogout.addEventListener("click", logoutTelegram);
+
+for (const button of els.tgMethods) {
+  button.addEventListener("click", () => {
+    const method = button.dataset.method;
+    if (method === "qr") {
+      tgMethod = "qr";
+      els.tgCodeFields.hidden = true;
+      els.tgDesktopFields.hidden = true;
+      startTelegramLogin("qr");
+    } else if (method === "code") {
+      tgMethod = "code";
+      els.tgCodeFields.hidden = false;
+      els.tgDesktopFields.hidden = true;
+      setTgError("");
+      els.tgPhone.focus();
+    } else {
+      tgMethod = "desktop";
+      els.tgCodeFields.hidden = true;
+      els.tgDesktopFields.hidden = false;
+      setTgError("");
+      els.tgDesktopPath.focus();
+    }
+  });
+}
+
+els.tgCodeStart.addEventListener("click", () => startTelegramLogin("code"));
+els.tgDesktopStart.addEventListener("click", () => startTelegramLogin("desktop"));
+els.tgSubmit.addEventListener("click", submitTelegramCode);
+els.tgCode.addEventListener("keydown", (event) => {
+  if (event.key === "Enter") submitTelegramCode();
+});
+els.tgCancel.addEventListener("click", cancelTelegramLogin);
+
+els.tgDesktopBrowse.addEventListener("click", async () => {
+  try {
+    const selected = await invoke("plugin:dialog|open", {
+      options: {
+        directory: true,
+        multiple: false,
+        title: "Choose Telegram Desktop tdata folder",
+      },
+    });
+    const path = typeof selected === "string" ? selected : selected?.path ?? null;
+    if (path) els.tgDesktopPath.value = path;
+  } catch (err) {
+    setTgError(errorText(err));
+  }
+});
+
+els.tgNamespace.addEventListener("change", async () => {
+  if (tgSession != null) return;
+  try {
+    await invoke("set_telegram_namespace", {
+      namespace: els.tgNamespace.value.trim() || "default",
+    });
+    await refreshTelegramStatus();
+  } catch (err) {
+    setTgError(errorText(err));
+  }
+});
+
+async function handleTelegramLoginEvent(event) {
+  const payload = event.payload || {};
+  if (tgStarting && tgSession == null) {
+    if (tgPendingEvents.length < 200) tgPendingEvents.push(event);
+    return;
+  }
+  if (payload.session !== tgSession) return;
+
+  if (event.event === "telegram-login-output") {
+    appendTgOutput(payload.text);
+    return;
+  }
+
+  // telegram-login-exit
+  tgSession = null;
+  stopTgQrTimer();
+  setTgRunning(false);
+  if (payload.success) {
+    toast(`Signed in to Telegram${payload.namespace ? ` (${payload.namespace})` : ""}`, "ok");
+    els.tgOutput.textContent = "";
+    await refreshTelegramStatus();
+  } else {
+    const tail = els.tgOutput.textContent.trim().split("\n").filter(Boolean).slice(-1)[0] || "";
+    setTgError(
+      tail
+        ? `Telegram sign-in failed: ${tail}`
+        : "Telegram sign-in failed. Check the details above and try again.",
+    );
+  }
+}
+
 (async function init() {
   try {
     const settings = await invoke("get_settings");
@@ -896,6 +1244,13 @@ els.history.addEventListener("dblclick", async (event) => {
 
     await listen("history-updated", () => {
       loadHistory();
+    });
+
+    await listen("telegram-login-output", (event) => {
+      handleTelegramLoginEvent({ event: "telegram-login-output", payload: event.payload });
+    });
+    await listen("telegram-login-exit", (event) => {
+      handleTelegramLoginEvent({ event: "telegram-login-exit", payload: event.payload });
     });
   } catch (err) {
     els.bridgeDot.className = "dot bad";

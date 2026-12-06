@@ -64,6 +64,13 @@
           />
         </div>
 
+        <button class="nav-btn" type="button" id="bookmark-toggle" title="Bookmark this page (Ctrl+D)"
+          aria-label="Bookmark this page">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"
+            stroke-linecap="round" stroke-linejoin="round">
+            <path d="m12 3 2.7 5.5 6.1.9-4.4 4.3 1 6.1L12 16.9 6.6 19.8l1-6.1L3.2 9.4l6.1-.9L12 3Z" />
+          </svg>
+        </button>
         <button class="go" type="submit" id="go">Go</button>
       </form>
 
@@ -87,6 +94,17 @@
         <button class="go" type="submit" id="home-save">Save</button>
         <button class="ghost" type="button" id="home-cancel">Cancel</button>
       </form>
+
+      <div class="bookmarks-bar" id="bookmarks-bar">
+        <span class="bookmarks-label" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"
+            stroke-linecap="round" stroke-linejoin="round">
+            <path d="M6 3h12a1 1 0 0 1 1 1v17l-7-4-7 4V4a1 1 0 0 1 1-1Z" />
+          </svg>
+        </span>
+        <div class="bookmarks" id="bookmarks"></div>
+        <span class="bookmarks-empty" id="bookmarks-empty">Press the star to bookmark this page</span>
+      </div>
     </div>
     <script src="browser.js"></script>
   </body>

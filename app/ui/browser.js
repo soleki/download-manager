@@ -15,6 +15,9 @@ const els = {
   homeInput: document.getElementById("home-input"),
   homeSave: document.getElementById("home-save"),
   homeCancel: document.getElementById("home-cancel"),
+  bookmarkToggle: document.getElementById("bookmark-toggle"),
+  bookmarks: document.getElementById("bookmarks"),
+  bookmarksEmpty: document.getElementById("bookmarks-empty"),
 };
 
 let tabs = [];
@@ -114,6 +117,124 @@ function renderTabs(view) {
 
   const selected = els.tabs.querySelector(`.tab[data-id="${CSS.escape(activeId || "")}"]`);
   if (selected) selected.scrollIntoView({ block: "nearest", inline: "nearest" });
+  updateBookmarkToggle();
+}
+
+/* ---------- bookmarks ---------- */
+
+const BOOKMARKS_KEY = "dm.bookmarks.v1";
+let bookmarks = [];
+
+function bookmarkUrl(value) {
+  try {
+    const url = new URL(value);
+    return /^https?:$/.test(url.protocol) ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+
+function loadBookmarks() {
+  try {
+    const stored = JSON.parse(localStorage.getItem(BOOKMARKS_KEY) || "[]");
+    bookmarks = Array.isArray(stored)
+      ? stored
+          .filter((item) => item && bookmarkUrl(item.url))
+          .map((item) => ({
+            url: bookmarkUrl(item.url),
+            title: String(item.title || item.url),
+          }))
+      : [];
+  } catch {
+    bookmarks = [];
+  }
+}
+
+function saveBookmarks() {
+  try {
+    localStorage.setItem(BOOKMARKS_KEY, JSON.stringify(bookmarks));
+  } catch {
+    // Storage can be unavailable; bookmarks still work for this session.
+  }
+}
+
+function currentTab() {
+  return tabs.find((tab) => tab.id === activeId) || null;
+}
+
+function bookmarkIndex(url) {
+  const target = bookmarkUrl(url);
+  if (!target) return -1;
+  return bookmarks.findIndex((item) => bookmarkUrl(item.url) === target);
+}
+
+function updateBookmarkToggle() {
+  els.bookmarkToggle.dataset.active = String(
+    Boolean(currentUrl) && bookmarkIndex(currentUrl) >= 0,
+  );
+}
+
+function renderBookmarks() {
+  els.bookmarks.replaceChildren();
+  els.bookmarksEmpty.hidden = bookmarks.length > 0;
+
+  for (const [index, item] of bookmarks.entries()) {
+    const chip = document.createElement("div");
+    chip.className = "bookmark";
+    chip.title = item.url;
+    chip.tabIndex = 0;
+    chip.setAttribute("role", "button");
+
+    const title = document.createElement("span");
+    title.className = "bookmark-title";
+    title.textContent = item.title || item.url;
+    chip.appendChild(title);
+
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "bookmark-remove";
+    remove.title = "Remove bookmark";
+    remove.setAttribute("aria-label", "Remove bookmark");
+    remove.innerHTML =
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" ' +
+      'stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18" />' +
+      '<path d="m6 6 12 12" /></svg>';
+    remove.addEventListener("click", (event) => {
+      event.stopPropagation();
+      bookmarks.splice(index, 1);
+      saveBookmarks();
+      renderBookmarks();
+      updateBookmarkToggle();
+    });
+    chip.appendChild(remove);
+
+    chip.addEventListener("click", () => navigate(item.url));
+    chip.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        navigate(item.url);
+      }
+    });
+    els.bookmarks.appendChild(chip);
+  }
+}
+
+function toggleBookmark() {
+  if (!currentUrl || currentUrl === "about:blank") {
+    toast("Open a page before bookmarking it");
+    return;
+  }
+  const index = bookmarkIndex(currentUrl);
+  if (index >= 0) {
+    bookmarks.splice(index, 1);
+  } else {
+    const tab = currentTab();
+    const title = (tab?.title || "").trim() || labelFor({ url: currentUrl });
+    bookmarks.push({ url: bookmarkUrl(currentUrl), title });
+  }
+  saveBookmarks();
+  renderBookmarks();
+  updateBookmarkToggle();
 }
 
 async function refreshTabs() {
@@ -169,11 +290,13 @@ els.forward.addEventListener("click", () => run("browser_forward"));
 els.reload.addEventListener("click", () => run("browser_reload"));
 els.home.addEventListener("click", () => run("browser_go_home"));
 els.newTab.addEventListener("click", newTab);
+els.bookmarkToggle.addEventListener("click", toggleBookmark);
 
 /* ---------- home-page settings ---------- */
 
 async function openSettings() {
   settingsOpen = true;
+  els.form.hidden = true;
   els.settings.hidden = false;
   els.settingsToggle.dataset.active = "true";
   try {
@@ -189,6 +312,7 @@ async function openSettings() {
 function closeSettings() {
   settingsOpen = false;
   els.settings.hidden = true;
+  els.form.hidden = false;
   els.settingsToggle.dataset.active = "false";
 }
 
@@ -236,6 +360,9 @@ document.addEventListener("keydown", (event) => {
     event.preventDefault();
     els.address.focus();
     els.address.select();
+  } else if (key === "d") {
+    event.preventDefault();
+    toggleBookmark();
   } else if (key === "t") {
     event.preventDefault();
     newTab();
@@ -257,6 +384,8 @@ document.addEventListener("keydown", (event) => {
 /* ---------- boot ---------- */
 
 (async function init() {
+  loadBookmarks();
+  renderBookmarks();
   try {
     await listen("browser-tabs", (event) => renderTabs(event.payload));
   } catch (err) {

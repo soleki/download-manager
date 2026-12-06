@@ -130,6 +130,8 @@ struct TdlnExportMessage {
     text: Option<String>,
     #[serde(default)]
     caption: Option<String>,
+    #[serde(default)]
+    raw: Option<serde_json::Value>,
 }
 
 /// Chat list item
@@ -149,23 +151,74 @@ pub struct TelegramDownloader {
     api_id: i32,
     api_hash: String,
     phone_number: Option<String>,
+    namespace: Arc<RwLock<String>>,
     chats_cache: Arc<RwLock<HashMap<i64, TelegramChat>>>,
     media_cache: Arc<RwLock<HashMap<i64, Vec<TelegramMediaFile>>>>,
 }
 
 impl TelegramDownloader {
     pub fn new() -> Result<Self> {
+        Self::new_with_namespace("default")
+    }
+
+    /// Construct the downloader with the configured tdln namespace already in
+    /// place. The app creates this before any command can touch it, so a
+    /// command can never race the startup task with a stale `default`.
+    pub fn new_with_namespace(namespace: impl Into<String>) -> Result<Self> {
         // Find tdln binary - check PATH first, then common locations
         let tdln_path = Self::find_tdln_binary()?;
+        let namespace = namespace.into();
+        let namespace = namespace.trim();
+        let namespace = if namespace.is_empty() {
+            "default".to_string()
+        } else {
+            namespace.to_string()
+        };
 
         Ok(Self {
             tdln_path,
             api_id: 0,
             api_hash: String::new(),
             phone_number: None,
+            namespace: Arc::new(RwLock::new(namespace)),
             chats_cache: Arc::new(RwLock::new(HashMap::new())),
             media_cache: Arc::new(RwLock::new(HashMap::new())),
         })
+    }
+
+    /// The tdln executable being used. The Tauri layer needs it to run
+    /// interactive login commands with streamed output.
+    pub fn tdln_path(&self) -> &Path {
+        &self.tdln_path
+    }
+
+    /// Account namespace used for exports and downloads.
+    pub async fn namespace(&self) -> String {
+        self.namespace.read().await.clone()
+    }
+
+    pub async fn set_namespace(&self, namespace: impl Into<String>) {
+        let namespace = namespace.into();
+        let namespace = namespace.trim();
+        *self.namespace.write().await = if namespace.is_empty() {
+            "default".to_string()
+        } else {
+            namespace.to_string()
+        };
+    }
+
+    fn command(&self) -> TokioCommand {
+        let mut cmd = TokioCommand::new(&self.tdln_path);
+        hide_console(&mut cmd);
+        cmd
+    }
+
+    async fn apply_namespace(&self, cmd: &mut TokioCommand) {
+        let namespace = self.namespace.read().await.clone();
+        if !namespace.trim().is_empty() {
+            cmd.arg("-n").arg(namespace);
+        }
+        cmd.arg("--no-color");
     }
 
     pub fn with_credentials(
@@ -259,7 +312,9 @@ impl TelegramDownloader {
         let mut attempt = 0;
         loop {
             attempt += 1;
-            let output = TokioCommand::new(&self.tdln_path)
+            let mut cmd = self.command();
+            self.apply_namespace(&mut cmd).await;
+            let output = cmd
                 .args([
                     "chat",
                     "export",
@@ -272,7 +327,7 @@ impl TelegramDownloader {
                 ])
                 .arg("-o")
                 .arg(export_path)
-                .args(["--with-content", "--no-color"])
+                .args(["--with-content", "--raw"])
                 .output()
                 .await
                 .map_err(|e| TelegramError::ExecutionFailed(format!("Failed to run tdln: {e}")))?;
@@ -293,15 +348,10 @@ impl TelegramDownloader {
         let mut attempt = 0;
         loop {
             attempt += 1;
-            let output = TokioCommand::new(&self.tdln_path)
-                .args([
-                    "download",
-                    "--dir",
-                    output_dir,
-                    "--json",
-                    "--overwrite",
-                    "--no-color",
-                ])
+            let mut cmd = self.command();
+            self.apply_namespace(&mut cmd).await;
+            let output = cmd
+                .args(["download", "--dir", output_dir, "--json", "--overwrite"])
                 .arg("--url")
                 .arg(url)
                 .output()
@@ -331,7 +381,12 @@ impl TelegramDownloader {
             .unwrap_or(0);
         let export_path =
             std::env::temp_dir().join(format!("dm-telegram-{}-{stamp}.json", std::process::id()));
-        let range = format!("{message_id},{message_id}");
+        // A Telegram post can be one item of an album. `tdln` stores every
+        // album item as its own message with a shared `grouped_id`, so export a
+        // small window around the linked message and keep the whole group.
+        let start = message_id.saturating_sub(9).max(1);
+        let end = message_id.saturating_add(9);
+        let range = format!("{start},{end}");
 
         let output = self
             .run_export(&chat_identifier, &range, &export_path)
@@ -353,9 +408,23 @@ impl TelegramDownloader {
 
         let text = text.trim_start_matches('\u{feff}');
         let export = serde_json::from_str::<TdlnExportFile>(text)?;
-        let mut media_files = Vec::new();
 
-        for message in export.messages {
+        let target = export
+            .messages
+            .iter()
+            .find(|message| message.id == message_id)
+            .ok_or(TelegramError::NoMedia)?;
+        let grouped_id = message_grouped_id(target);
+
+        let mut media_files = Vec::new();
+        for message in &export.messages {
+            // Only the linked post, or the other members of its album.
+            if message.id != message_id
+                && (grouped_id.is_none() || message_grouped_id(message) != grouped_id)
+            {
+                continue;
+            }
+
             if let Some(value) = message.file.as_ref() {
                 let Some((file_name, file_size, mime_type)) = export_file_info(value) else {
                     continue;
@@ -373,7 +442,10 @@ impl TelegramDownloader {
                         .clone()
                         .or_else(|| message.text.clone())
                         .unwrap_or_default(),
-                    download_url: Some(url.to_string()),
+                    // Every album item has its own message URL, so selecting
+                    // several items downloads each one instead of deduplicating
+                    // them into the linked post.
+                    download_url: Some(message_url(&chat_identifier, message.id)),
                     local_path: None,
                     selected: true,
                 });
@@ -517,50 +589,83 @@ impl TelegramDownloader {
         Ok(vec![])
     }
 
-    /// Login to Telegram using tdln
-    pub async fn tdln_login(
-        &self,
-        phone: &str,
-        namespace: &str,
-    ) -> std::result::Result<String, TelegramError> {
-        let output = TokioCommand::new(&self.tdln_path)
-            .args(["login", "-n", namespace, "-T", "sms", phone])
+    /// List the Telegram accounts currently signed in through tdln.
+    pub async fn account_list(&self) -> std::result::Result<serde_json::Value, TelegramError> {
+        let mut cmd = self.command();
+        let output = cmd
+            .args(["account", "ls", "--json"])
             .output()
             .await
             .map_err(|e| {
-                TelegramError::ExecutionFailed(format!("Failed to run tdln login: {}", e))
+                TelegramError::ExecutionFailed(format!("Failed to run tdln account ls: {e}"))
             })?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(TelegramError::ExecutionFailed(format!(
-                "tdln login failed: {}",
-                stderr
+                "tdln account ls failed: {}",
+                stderr.trim()
             )));
         }
 
-        Ok(String::from_utf8_lossy(&output.stdout).to_string())
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let trimmed = stdout.trim();
+        if trimmed.is_empty() {
+            return Ok(serde_json::Value::Array(Vec::new()));
+        }
+        Ok(serde_json::from_str(trimmed)?)
     }
 
-    /// Logout from Telegram
+    /// Logout from the current namespace.
     pub async fn tdln_logout(&self) -> std::result::Result<String, TelegramError> {
-        let output = TokioCommand::new(&self.tdln_path)
-            .args(["logout"])
-            .output()
-            .await
-            .map_err(|e| {
-                TelegramError::ExecutionFailed(format!("Failed to run tdln logout: {}", e))
-            })?;
+        let mut cmd = self.command();
+        self.apply_namespace(&mut cmd).await;
+        let output = cmd.arg("logout").output().await.map_err(|e| {
+            TelegramError::ExecutionFailed(format!("Failed to run tdln logout: {}", e))
+        })?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(TelegramError::ExecutionFailed(format!(
                 "tdln logout failed: {}",
-                stderr
+                stderr.trim()
             )));
         }
 
         Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    }
+}
+
+/// Telegram groups album items with a shared numeric `grouped_id` in the raw
+/// message metadata.
+fn message_grouped_id(message: &TdlnExportMessage) -> Option<i64> {
+    message
+        .raw
+        .as_ref()
+        .and_then(|raw| raw.get("grouped_id"))
+        .and_then(|value| value.as_i64())
+}
+
+/// Build the canonical public URL for one message in a chat.
+fn message_url(chat_identifier: &str, message_id: i64) -> String {
+    if let Some(private_id) = chat_identifier.strip_prefix("c/") {
+        format!("https://t.me/c/{private_id}/{message_id}")
+    } else {
+        format!("https://t.me/{chat_identifier}/{message_id}")
+    }
+}
+
+/// Windows: prevent a console window from flashing when tdln is launched from
+/// a GUI process.
+fn hide_console(cmd: &mut TokioCommand) {
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cmd;
     }
 }
 

@@ -10,8 +10,11 @@
 /// conservative and idempotent, and it never touches page scripts.
 pub const COSMETIC_SCRIPT: &str = r##"
 (function () {
-  if (window.__dmAdblock) return;
-  window.__dmAdblock = true;
+  // The script is injected on both page-load start and finish. Keep a shared
+  // state so a second injection still repairs the CSS, but never registers
+  // duplicate observers or timers.
+  var state = window.__dmAdblock;
+  if (!state) state = window.__dmAdblock = { observing: false };
 
   var selectors = [
     /* Google Ads */
@@ -37,8 +40,11 @@ pub const COSMETIC_SCRIPT: &str = r##"
     '[id*="taboola"]',
     '[class*="outbrain"]',
     '[id*="outbrain"]',
-    '[class*="ad-"]:not([class*="ad-dress"]):not([class*="ad-min"]):not([class*="ad-vice"])',
-    '[id*="ad-"]:not([id*="address"]):not([id*="admin"]):not([id*="advanced"])',
+    '[class^="ad-"]:not([class*="ad-dress"]):not([class*="ad-min"]):not([class*="ad-vice"])',
+    '[class*=" ad-"]',
+    '[id^="ad-"]:not([id*="address"]):not([id*="admin"]):not([id*="advanced"])',
+    '[class$="-ad"]',
+    '[class*="-ad-"]',
 
     /* Ad networks & widgets */
     '#carbonads',
@@ -87,7 +93,6 @@ pub const COSMETIC_SCRIPT: &str = r##"
     '[class*="email-capture"]',
     '[class*="subscribe-modal"]',
     '[class*="popup-overlay"]',
-    '.modal-backdrop',
 
     /* Cookie consent banners (European sites) */
     '#cookie-banner',
@@ -113,6 +118,143 @@ pub const COSMETIC_SCRIPT: &str = r##"
     'iframe[src*="zendesk.com"]',
     'iframe[src*="tawk.to"]',
     'iframe[src*="crisp.chat"]',
+
+    /* Generic containers used by many ad networks and video players */
+    '.ad',
+    '.ads',
+    '.ad-zone',
+    '.ads-container',
+    '.ads-wrapper',
+    '.ad-holder',
+    '.ad-overlay',
+    '.ad-popup',
+    '.ad-modal',
+    '.ad-sticky',
+    '.ad-rectangle',
+    '.ad-leaderboard',
+    '.ad-skyscraper',
+    '.adsense',
+    '.adsense-container',
+    '.dfp-container',
+    '.gpt-ad',
+    '.gpt-slot',
+    '.video-ad',
+    '.video-ads',
+    '.ima-ad-container',
+    '.interstitial-ad',
+    '.sticky-ad',
+    '.promo-ad',
+    '.promoted-content',
+    '.sponsored-content',
+    '.sponsored-post',
+    '.native-ad-container',
+    '.widget-ad',
+    '.sidebar-ads',
+    '.footer-ads',
+    '.header-ads',
+    '.masthead-ad',
+
+    /* Content recommendation networks */
+    '#taboola',
+    '.taboola',
+    '[id^="taboola"]',
+    '[class^="taboola"]',
+    '#outbrain',
+    '.outbrain',
+    '[id^="outbrain"]',
+    '[class^="outbrain"]',
+    '#mgid',
+    '.mgid',
+    '[id^="mgid"]',
+    '[class^="mgid"]',
+    '.revcontent',
+    '[id^="revcontent"]',
+    '.zergnet',
+    '[id^="zergnet"]',
+    '.content-recommendation',
+    '.recommended-ads',
+
+    /* Popunders / interstitials / anti-adblock overlays */
+    '[class*="popunder"]',
+    '[id*="popunder"]',
+    '[class*="interstitial"]',
+    '[id*="interstitial"]',
+    '[class*="anti-adblock"]',
+    '[id*="anti-adblock"]',
+    '[class*="adblock-message"]',
+    '[class*="adblock-notice"]',
+    '[class*="adblocker"]',
+    '[id*="adblock-warning"]',
+
+    /* Iframe ad slots loaded by ad networks */
+    'iframe[src*="/ads/"]',
+    'iframe[src*="adserver"]',
+    'iframe[src*="adservice"]',
+    'iframe[src*="adnxs"]',
+    'iframe[src*="criteo"]',
+    'iframe[src*="taboola"]',
+    'iframe[src*="outbrain"]',
+    'iframe[src*="googlesyndication"]',
+    'iframe[src*="doubleclick"]',
+    'iframe[src*="amazon-adsystem"]',
+    'iframe[src*="moatads"]',
+
+    /* Additional easy-list style slots */
+    '.adbox',
+    '.adsbox',
+    '.ad-slot-container',
+    '.ad-slot-wrapper',
+    '.adserver',
+    '.advert-container',
+    '.advert-wrapper',
+    '.advertisment',
+    '.advertising-block',
+    '.adsbygoogle-noablate',
+    '.adsbygoogle-resize',
+    '.google-ads',
+    '.google-ad-slot',
+    '.google-ad-container',
+    '.adthrive',
+    '.adthrive-ad',
+    '.ezoic-ad',
+    '.ezoic-adpicker-ad',
+    '.ezoic-ads',
+    '.mediavine-ad',
+    '.mv-ad-box',
+    '.monumetric-ad',
+    '.outbrain-widget',
+    '.taboola-widget',
+    '.taboola-container',
+    '.OUTBRAIN',
+    '.ob-widget',
+    '.trc_related_container',
+    '.trc_rbox',
+    '.zergnet-widget',
+    '[data-ad]',
+    '[data-ad-unit]',
+    '[data-ad-container]',
+    '[data-advertisement]',
+    '[data-google-query-id]',
+    '[data-google-av-cxn]',
+    '[aria-label*="advertisement" i]',
+    '[aria-label*="sponsored" i]',
+
+    /* Video ad overlays and skip controls */
+    '.ytp-ad-overlay-container',
+    '.ytp-ad-text-overlay',
+    '.ytp-ad-image-overlay',
+    '.ytp-ad-player-overlay',
+    '.ytp-ad-progress-list',
+    '.ytp-ad-module',
+    '.video-ads.ytp-ad-module',
+    '.ima-ad-container',
+    '.jw-ads-container',
+    '.jw-ad',
+    '.vjs-ad-container',
+
+    /* Sticky social / share bars that overlay content */
+    '.share-bar-sticky',
+    '.social-sticky',
   ];
 
   var css = selectors.join(',') +
@@ -133,20 +275,56 @@ pub const COSMETIC_SCRIPT: &str = r##"
 
   function clean() {
     var frames = document.querySelectorAll(
-      'iframe[src*="doubleclick.net"],iframe[src*="googlesyndication.com"],iframe[src*="googletagmanager.com"],iframe[src*="google-analytics.com"],iframe[src*="facebook.com/plugins"],iframe[src*="facebook.net"],iframe[src*="platform.twitter.com"],iframe[src*="disqus.com"],iframe[src*="quantserve.com"],iframe[src*="scorecardresearch.com"],iframe[src*="intercom.io"],iframe[src*="drift.com"],iframe[src*="zendesk.com"],iframe[src*="tawk.to"],iframe[src*="crisp.chat"]'
+      'iframe[src*="doubleclick.net"],iframe[src*="googlesyndication.com"],iframe[src*="googletagmanager.com"],iframe[src*="google-analytics.com"],iframe[src*="facebook.com/plugins"],iframe[src*="facebook.net"],iframe[src*="platform.twitter.com"],iframe[src*="disqus.com"],iframe[src*="quantserve.com"],iframe[src*="scorecardresearch.com"],iframe[src*="intercom.io"],iframe[src*="drift.com"],iframe[src*="zendesk.com"],iframe[src*="tawk.to"],iframe[src*="crisp.chat"],iframe[src*="adnxs"],iframe[src*="criteo"],iframe[src*="taboola"],iframe[src*="outbrain"],iframe[src*="amazon-adsystem"],iframe[src*="moatads"]'
     );
     for (var i = 0; i < frames.length; i += 1) frames[i].remove();
   }
 
+  // Brave-style skip for common video ad overlays. This only acts on
+  // well-known player controls and never touches the page video data.
+  function nudgeVideoAds() {
+    var skips = document.querySelectorAll(
+      '.ytp-ad-skip-button,.ytp-ad-skip-button-modern,.ytp-skip-ad-button,' +
+      '.ytp-ad-skip-button-container button,button[aria-label^="Skip"]'
+    );
+    for (var i = 0; i < skips.length; i += 1) {
+      try { skips[i].click(); } catch (_) {}
+    }
+    var overlays = document.querySelectorAll(
+      '.ytp-ad-overlay-container,.ytp-ad-text-overlay,.ytp-ad-image-overlay,' +
+      '.ytp-ad-player-overlay-layout,.jw-ad,.vjs-ad-container'
+    );
+    for (var j = 0; j < overlays.length; j += 1) {
+      try { overlays[j].remove(); } catch (_) {}
+    }
+  }
+
   inject();
   try { clean(); } catch (_) {}
-  try {
-    new MutationObserver(function () {
+
+  var scheduled = false;
+  function sweep() {
+    if (scheduled) return;
+    scheduled = true;
+    setTimeout(function () {
+      scheduled = false;
       try { clean(); } catch (_) {}
-      // Re-inject CSS if removed
+      try { nudgeVideoAds(); } catch (_) {}
+      // Re-inject CSS if a site removed it.
       if (!document.querySelector('style[data-dm-adblock]')) inject();
-    }).observe(document.documentElement, { childList: true, subtree: true });
-  } catch (_) {}
+    }, 200);
+  }
+
+  if (!state.observing) {
+    try {
+      new MutationObserver(sweep).observe(document.documentElement, {
+        childList: true,
+        subtree: true,
+      });
+      state.observing = true;
+      setInterval(nudgeVideoAds, 1500);
+    } catch (_) {}
+  }
 })();
 "##;
 
@@ -185,8 +363,6 @@ const BLOCKED_HOSTS: &[&str] = &[
     "facebook.net",
     "staticxx.facebook.com",
     "pixel.facebook.com",
-    "www.facebook.com/tr",
-    "facebook.com/plugins",
     /* === Major Ad Networks === */
     "adnxs.com",
     "adnxs.net",
@@ -381,6 +557,83 @@ const BLOCKED_HOSTS: &[&str] = &[
     "bugsnag.com",
     "airbrake.io",
     "trackjs.com",
+    /* === Search / social ad servers === */
+    "googleadservices.com",
+    "adwords.google.com",
+    "stats.g.doubleclick.net",
+    "pagead.l.doubleclick.net",
+    "ads.linkedin.com",
+    "analytics.tiktok.com",
+    "ads.tiktok.com",
+    "business-api.tiktok.com",
+    "analytics.instagram.com",
+    "ads.pinterest.com",
+    "trk.pinterest.com",
+    "an.yandex.ru",
+    "ads.yandex.com",
+    "yabs.yandex.ru",
+    /* === More ad exchanges and video ad servers === */
+    "33across.com",
+    "adap.tv",
+    "adcash.com",
+    "adcolony.com",
+    "adkernel.com",
+    "admaven.com",
+    "adsafety.net",
+    "appnexus.com",
+    "bidr.io",
+    "bidswitch.net",
+    "clickadu.com",
+    "contextweb.com",
+    "exoclick.com",
+    "flashtalking.com",
+    "gumgum.com",
+    "hilltopads.net",
+    "indexexchange.com",
+    "innovid.com",
+    "juicyads.com",
+    "lijit.com",
+    "media.net",
+    "onclickads.net",
+    "onclckds.com",
+    "plugrush.com",
+    "popcash.net",
+    "popmyads.com",
+    "pushground.com",
+    "realsrv.com",
+    "serving-sys.com",
+    "sizmek.com",
+    "smartyads.com",
+    "snapads.com",
+    "sovrn.com",
+    "spotx.tv",
+    "trafficfactory.biz",
+    "trafficjunky.net",
+    "tremorvideo.com",
+    "trkclk.com",
+    "tsyndicate.com",
+    "yieldlab.net",
+    "yieldmanager.com",
+    "zemanta.com",
+];
+
+/// Exact host/path prefixes that must be blocked without using broad path
+/// patterns (for example `/tr` on facebook.com is a tracking pixel, but `/tr`
+/// on another site can be a normal language path).
+const BLOCKED_HOST_PATHS: &[(&str, &str)] = &[
+    ("facebook.com", "/tr"),
+    ("facebook.com", "/plugins"),
+    ("youtube.com", "/api/stats/ads"),
+    ("youtube.com", "/api/stats/atr"),
+    ("youtube.com", "/get_midroll_info"),
+    ("youtube.com", "/pagead/"),
+    ("youtube.com", "/ptracking"),
+    ("google.com", "/pagead/"),
+    ("linkedin.com", "/li/track"),
+    ("reddit.com", "/ads/"),
+    ("twitter.com", "/i/adsct"),
+    ("x.com", "/i/adsct"),
+    ("pinterest.com", "/resource/log_event"),
 ];
 
 /// Path/query fragments used by ad delivery that may appear on mixed hosts.
@@ -401,31 +654,14 @@ const BLOCKED_PATTERNS: &[&str] = &[
     "/prebid/",
     "/pubads/",
     "/securepubads/",
-    /* Tracking params */
+    /* Ad identifiers */
     "adsbygoogle",
     "googleads",
     "doubleclick",
-    "utm_source",
-    "utm_medium",
-    "utm_campaign",
-    "utm_content",
-    "utm_term",
-    "fbclid",
-    "gclid",
-    "msclkid",
-    "ttclid",
-    "li_fat_id",
-    "_hsenc",
-    "_hsmi",
-    "mc_cid",
-    "mc_eid",
     /* Ad tech */
     "prebid",
     "headerbidding",
-    "rtb",
     "programmatic",
-    "ssp",
-    "dsp",
     "adexchange",
     "adnxs",
     "adform",
@@ -451,6 +687,12 @@ const BLOCKED_PATTERNS: &[&str] = &[
     "trafficfactory",
     "plugrush",
     "ero-advertising",
+    "/api/stats/ads",
+    "/api/stats/atr",
+    "/get_midroll_info",
+    "/ptracking",
+    "/resource/log_event",
+    "/i/adsct",
 ];
 
 /// True when a URL should be dropped before it is fetched.
@@ -487,11 +729,39 @@ fn is_blocked_request(url: &str, document: bool) -> bool {
         return true;
     }
 
+    // Many ad networks use unbranded subdomains such as `ads.example.com`.
+    // These prefixes are not used for normal page assets, so block them
+    // generically in addition to the curated host list.
+    if let Some(first) = host.split('.').next() {
+        if matches!(
+            first,
+            "ads"
+                | "adserver"
+                | "adservice"
+                | "advertising"
+                | "advert"
+                | "tracking"
+                | "tracker"
+                | "pixel"
+        ) {
+            return true;
+        }
+    }
+
     if document {
         return false;
     }
 
     let path = parsed.path().to_ascii_lowercase();
+    if BLOCKED_HOST_PATHS.iter().any(|(blocked_host, prefix)| {
+        host_matches(&host, blocked_host)
+            && (path == *prefix
+                || path.starts_with(&format!("{prefix}/"))
+                || (prefix.ends_with('/') && path.starts_with(prefix)))
+    }) {
+        return true;
+    }
+
     let query = parsed.query().unwrap_or("").to_ascii_lowercase();
     BLOCKED_PATTERNS
         .iter()
@@ -666,6 +936,16 @@ mod tests {
             "https://securepubads.g.doubleclick.net/tag/js/gpt.js"
         ));
         assert!(is_blocked("https://www.google-analytics.com/analytics.js"));
+        assert!(is_blocked("https://ads.example.com/slot.js"));
+        assert!(is_blocked("https://tracking.example.com/pixel"));
+    }
+
+    #[test]
+    fn blocks_known_tracking_paths() {
+        assert!(is_blocked("https://www.facebook.com/tr/?id=123"));
+        assert!(is_blocked("https://www.youtube.com/api/stats/ads?x=1"));
+        assert!(is_blocked("https://www.youtube.com/get_midroll_info"));
+        assert!(is_blocked("https://www.reddit.com/ads/foo.png"));
     }
 
     #[test]
@@ -674,6 +954,22 @@ mod tests {
         assert!(!is_blocked("https://www.google.com/search?q=rust"));
         assert!(!is_blocked("https://cdn.jsdelivr.net/npm/vue.js"));
         assert!(!is_blocked("https://i.ytimg.com/vi/abc/hqdefault.jpg"));
+        assert!(!is_blocked("https://www.facebook.com/true-story"));
+        assert!(!is_blocked("https://www.youtube.com/watch?v=abc"));
+        assert!(!is_blocked("https://downloads.example.com/app.js"));
+        assert!(!is_blocked("https://assets.example.com/app.css"));
+        assert!(!is_blocked("https://ad.nl/"));
+        assert!(!is_blocked("https://www.ad.nl/"));
         assert!(!is_blocked("about:blank"));
+    }
+
+    #[test]
+    fn document_navigation_ignores_tracking_parameters() {
+        assert!(!is_blocked_document(
+            "https://example.com/article?utm_source=newsletter"
+        ));
+        assert!(is_blocked_document(
+            "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js"
+        ));
     }
 }

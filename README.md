@@ -25,6 +25,12 @@ engine-level ad/popup blocking on Windows, an editable IDM-style confirmation
 dialog for every download, Telegram and MEGA link pickers, and native reveal
 in the file manager.
 
+**Milestone 6 — accounts, albums, and bookmarks: done.** Telegram album
+resolution (photo + video siblings), in-app Telegram login (QR, phone code,
+or Telegram Desktop import), hidden `tdln` console windows, a bookmark bar in
+the embedded browser, substantially expanded Brave-style cosmetic and network
+ad blocking, and rebuilt Chromium/Firefox extension packages.
+
 ## Architecture
 
 | Crate | Responsibility |

@@ -5,6 +5,7 @@ mod history;
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -26,6 +27,8 @@ use tauri::{
     AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindowBuilder,
     Window, WindowEvent,
 };
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::Command as TokioCommand;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tower_http::cors::{Any, CorsLayer};
@@ -53,7 +56,9 @@ struct AppState {
     pending_seq: AtomicU64,
     telegram_downloader: Arc<tokio::sync::OnceCell<TelegramDownloader>>,
     mega_downloader: Arc<tokio::sync::OnceCell<MegaDownloader>>,
-    telegram_auth: Arc<Mutex<Option<TelegramAuthState>>>,
+    telegram_namespace: Mutex<String>,
+    telegram_login: Arc<tokio::sync::Mutex<Option<TelegramLoginSession>>>,
+    telegram_login_seq: AtomicU64,
     telegram_temp_dir: Arc<Mutex<Option<PathBuf>>>,
     pending_telegram_picker: Mutex<Option<PickerRequest>>,
     pending_mega_picker: Mutex<Option<PickerRequest>>,
@@ -69,10 +74,23 @@ struct PickerRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct TelegramAuthState {
     is_logged_in: bool,
     phone_number: Option<String>,
     namespace: String,
+    username: Option<String>,
+    first_name: Option<String>,
+    user_id: Option<i64>,
+    error: Option<String>,
+}
+
+/// Interactive `tdln login` process. The stdin pipe is kept so the web UI can
+/// submit the login code / 2FA password (or poll a fresh QR code).
+struct TelegramLoginSession {
+    id: u64,
+    pid: u32,
+    stdin: Option<tokio::process::ChildStdin>,
 }
 
 struct JobRecord {
@@ -109,6 +127,7 @@ struct Settings {
     download_dir: String,
     browser_home: String,
     bridge_port: u16,
+    telegram_namespace: String,
     version: String,
 }
 
@@ -118,6 +137,8 @@ struct StoredSettings {
     download_dir: Option<String>,
     #[serde(default)]
     browser_home: Option<String>,
+    #[serde(default)]
+    telegram_namespace: Option<String>,
 }
 
 /// State for the multi-tab browser. Tab webviews are labelled
@@ -187,6 +208,16 @@ fn current_download_dir(app: &AppHandle) -> PathBuf {
     dir
 }
 
+fn current_telegram_namespace(app: &AppHandle) -> String {
+    let st = app.state::<AppState>();
+    let namespace = st
+        .telegram_namespace
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    namespace
+}
+
 fn current_browser_home(app: &AppHandle) -> Option<String> {
     let st = app.state::<AppState>();
     let home = st
@@ -202,6 +233,7 @@ fn settings_payload(app: &AppHandle) -> Settings {
         download_dir: current_download_dir(app).to_string_lossy().into_owned(),
         browser_home: current_browser_home(app).unwrap_or_default(),
         bridge_port: BRIDGE_PORT,
+        telegram_namespace: current_telegram_namespace(app),
         version: env!("CARGO_PKG_VERSION").to_string(),
     }
 }
@@ -211,6 +243,7 @@ fn persist_settings(app: &AppHandle) {
     let stored = StoredSettings {
         download_dir: Some(current_download_dir(app).to_string_lossy().into_owned()),
         browser_home: current_browser_home(app),
+        telegram_namespace: Some(current_telegram_namespace(app)),
     };
     if let Ok(json) = serde_json::to_string_pretty(&stored) {
         let st = app.state::<AppState>();
@@ -782,7 +815,10 @@ async fn spawn_telegram_download(app: AppHandle, id: String, url: String) -> Res
     let st = app.state::<AppState>();
     let downloader = st
         .telegram_downloader
-        .get_or_try_init(|| async { TelegramDownloader::new().map_err(|e| e.to_string()) })
+        .get_or_try_init(|| async {
+            TelegramDownloader::new_with_namespace(current_telegram_namespace(&app))
+                .map_err(|e| e.to_string())
+        })
         .await?;
 
     // Get the job to find dest_dir
@@ -1144,7 +1180,7 @@ fn clear_history(app: AppHandle) -> Vec<HistoryEntry> {
     Vec::new()
 }
 
-const BROWSER_CHROME_HEIGHT: f64 = 88.0;
+const BROWSER_CHROME_HEIGHT: f64 = 118.0;
 const GOOGLE_SEARCH: &str = "https://www.google.com/search";
 
 fn browser_home_url(app: &AppHandle) -> tauri::Url {
@@ -2128,7 +2164,10 @@ async fn get_telegram_media(app: AppHandle, url: String) -> Result<Vec<TelegramM
     let st = app.state::<AppState>();
     let downloader = st
         .telegram_downloader
-        .get_or_try_init(|| async { TelegramDownloader::new().map_err(|e| e.to_string()) })
+        .get_or_try_init(|| async {
+            TelegramDownloader::new_with_namespace(current_telegram_namespace(&app))
+                .map_err(|e| e.to_string())
+        })
         .await?;
     downloader
         .extract_media_from_url(&url)
@@ -2147,7 +2186,10 @@ async fn download_telegram_files(
     let st = app.state::<AppState>();
     let downloader = st
         .telegram_downloader
-        .get_or_try_init(|| async { TelegramDownloader::new().map_err(|e| e.to_string()) })
+        .get_or_try_init(|| async {
+            TelegramDownloader::new_with_namespace(current_telegram_namespace(&app))
+                .map_err(|e| e.to_string())
+        })
         .await?;
 
     let options = TelegramDownloadOptions {
@@ -2221,74 +2263,352 @@ async fn open_telegram_picker(
     Ok(())
 }
 
-/// Get Telegram authentication status
+/// Get Telegram authentication status by asking tdln for its account list.
 #[tauri::command]
 async fn get_telegram_auth_status(app: AppHandle) -> Result<TelegramAuthState, String> {
     let st = app.state::<AppState>();
-    let auth = st.telegram_auth.lock().unwrap();
-    Ok(auth.clone().unwrap_or(TelegramAuthState {
-        is_logged_in: false,
+    let downloader = st
+        .telegram_downloader
+        .get_or_try_init(|| async {
+            TelegramDownloader::new_with_namespace(current_telegram_namespace(&app))
+                .map_err(|e| e.to_string())
+        })
+        .await?;
+    let namespace = current_telegram_namespace(&app);
+
+    let accounts = match downloader.account_list().await {
+        Ok(accounts) => accounts,
+        Err(error) => {
+            return Ok(TelegramAuthState {
+                is_logged_in: false,
+                phone_number: None,
+                namespace,
+                username: None,
+                first_name: None,
+                user_id: None,
+                error: Some(error.to_string()),
+            });
+        }
+    };
+
+    let items = accounts.as_array().cloned().unwrap_or_default();
+    // Only report the selected namespace. Falling back to another account
+    // would claim the current namespace is signed in when it is not.
+    let account = items
+        .iter()
+        .find(|item| item.get("namespace").and_then(|v| v.as_str()) == Some(namespace.as_str()));
+    let text = |key: &str| {
+        account
+            .and_then(|item| item.get(key))
+            .and_then(|value| value.as_str())
+            .map(str::to_string)
+    };
+
+    Ok(TelegramAuthState {
+        is_logged_in: account.is_some(),
         phone_number: None,
-        namespace: "default".to_string(),
-    }))
+        namespace,
+        username: text("username"),
+        first_name: text("first_name"),
+        user_id: account
+            .and_then(|item| item.get("user_id"))
+            .and_then(|value| value.as_i64()),
+        error: None,
+    })
 }
 
-/// Login to Telegram using tdln
+/// Start `tdln login` and stream its prompts/QR code to the web UI.
 #[tauri::command]
-async fn telegram_login(
+async fn telegram_login_start(
     app: AppHandle,
-    phone: String,
+    method: String,
+    phone: Option<String>,
+    desktop: Option<String>,
+    passcode: Option<String>,
     namespace: Option<String>,
-) -> Result<(), String> {
+) -> Result<u64, String> {
+    let method = method.trim().to_ascii_lowercase();
+    if !matches!(method.as_str(), "qr" | "code" | "desktop") {
+        return Err("Choose QR, code, or Telegram Desktop login".into());
+    }
+
     let state = app.state::<AppState>();
     let downloader = state
         .telegram_downloader
-        .get_or_try_init(|| async { TelegramDownloader::new().map_err(|e| e.to_string()) })
+        .get_or_try_init(|| async {
+            TelegramDownloader::new_with_namespace(current_telegram_namespace(&app))
+                .map_err(|e| e.to_string())
+        })
         .await?;
+    let tdln = downloader.tdln_path().to_path_buf();
 
-    let namespace = namespace.unwrap_or_else(|| "default".to_string());
+    let namespace = namespace
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| current_telegram_namespace(&app));
 
-    // Run tdln login command
-    let _output = downloader
-        .tdln_login(&phone, &namespace)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    // Update auth state
-    {
-        let mut auth = state.telegram_auth.lock().unwrap();
-        *auth = Some(TelegramAuthState {
-            is_logged_in: true,
-            phone_number: Some(phone),
-            namespace,
-        });
+    // `tdln login` refuses to start when the namespace already holds a
+    // session. Tell the user how to proceed instead of showing a raw tdln error.
+    if let Ok(accounts) = downloader.account_list().await {
+        let signed_in = accounts
+            .as_array()
+            .map(|items| {
+                items.iter().any(|item| {
+                    item.get("namespace").and_then(|value| value.as_str())
+                        == Some(namespace.as_str())
+                })
+            })
+            .unwrap_or(false);
+        if signed_in {
+            return Err(format!(
+                "Namespace `{namespace}` is already signed in. Log out first, or choose a different namespace (for example `work`)."
+            ));
+        }
     }
 
+    let mut cmd = TokioCommand::new(&tdln);
+    cmd.arg("-n").arg(&namespace);
+    cmd.args(["login", "-T", &method, "--no-color"]);
+
+    match method.as_str() {
+        "code" => {
+            let number = phone.as_deref().unwrap_or_default();
+            if number.trim().is_empty() {
+                return Err("Enter your phone number in international format".into());
+            }
+        }
+        "desktop" => {
+            let path = desktop.unwrap_or_default();
+            if path.trim().is_empty() {
+                return Err("Choose your Telegram Desktop / tdata folder".into());
+            }
+            cmd.arg("-d").arg(path);
+            if let Some(passcode) = passcode.filter(|value| !value.is_empty()) {
+                cmd.arg("-p").arg(passcode);
+            }
+        }
+        _ => {}
+    }
+
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to start tdln login: {e}"))?;
+    let pid = child.id().unwrap_or(0);
+    let mut stdin = child.stdin.take();
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    if method == "code" {
+        if let (Some(stdin), Some(phone)) = (stdin.as_mut(), phone) {
+            let line = format!("{}\n", phone.trim());
+            stdin
+                .write_all(line.as_bytes())
+                .await
+                .map_err(|e| format!("Could not send the phone number: {e}"))?;
+            stdin
+                .flush()
+                .await
+                .map_err(|e| format!("Could not send the phone number: {e}"))?;
+        }
+    }
+
+    let id = state.telegram_login_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    *state.telegram_login.lock().await = Some(TelegramLoginSession { id, pid, stdin });
+
+    if let Some(stdout) = stdout {
+        spawn_telegram_login_reader(stdout, app.clone(), id, "stdout");
+    }
+    if let Some(stderr) = stderr {
+        spawn_telegram_login_reader(stderr, app.clone(), id, "stderr");
+    }
+
+    let wait_app = app.clone();
+    let wait_namespace = namespace.clone();
+    tauri::async_runtime::spawn(async move {
+        let status = child.wait().await;
+        let success = status.map(|status| status.success()).unwrap_or(false);
+
+        let state = wait_app.state::<AppState>();
+        {
+            let mut guard = state.telegram_login.lock().await;
+            if guard.as_ref().map(|session| session.id) == Some(id) {
+                *guard = None;
+            }
+        }
+
+        if success {
+            if let Some(downloader) = state.telegram_downloader.get() {
+                downloader.set_namespace(wait_namespace.clone()).await;
+            }
+            *state
+                .telegram_namespace
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = wait_namespace.clone();
+            persist_settings(&wait_app);
+        }
+
+        let _ = wait_app.emit(
+            "telegram-login-exit",
+            serde_json::json!({
+                "session": id,
+                "success": success,
+                "namespace": wait_namespace,
+            }),
+        );
+    });
+
+    Ok(id)
+}
+
+fn spawn_telegram_login_reader<R>(mut reader: R, app: AppHandle, session: u64, stream: &'static str)
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    tauri::async_runtime::spawn(async move {
+        let mut buffer = vec![0u8; 8192];
+        loop {
+            match reader.read(&mut buffer).await {
+                Ok(0) => break,
+                Ok(read) => {
+                    let text = String::from_utf8_lossy(&buffer[..read]).into_owned();
+                    let _ = app.emit(
+                        "telegram-login-output",
+                        serde_json::json!({
+                            "session": session,
+                            "stream": stream,
+                            "text": text,
+                        }),
+                    );
+                }
+                Err(_) => break,
+            }
+        }
+    });
+}
+
+/// Send a line (phone code, 2FA password, or an empty line to refresh a QR).
+#[tauri::command]
+async fn telegram_login_input(app: AppHandle, session: u64, value: String) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let mut guard = state.telegram_login.lock().await;
+    let session_state = guard.as_mut().ok_or("No Telegram login is in progress")?;
+    if session_state.id != session {
+        return Err("That Telegram login is no longer active".into());
+    }
+    let stdin = session_state
+        .stdin
+        .as_mut()
+        .ok_or("The login process is not accepting input")?;
+    stdin
+        .write_all(format!("{value}\n").as_bytes())
+        .await
+        .map_err(|e| format!("Could not send input to tdln: {e}"))?;
+    stdin
+        .flush()
+        .await
+        .map_err(|e| format!("Could not send input to tdln: {e}"))?;
     Ok(())
 }
 
-/// Logout from Telegram
 #[tauri::command]
-async fn telegram_logout(app: AppHandle) -> Result<(), String> {
+async fn telegram_login_cancel(app: AppHandle, session: u64) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let login = {
+        let mut guard = state.telegram_login.lock().await;
+        if guard.as_ref().map(|item| item.id) != Some(session) {
+            return Ok(());
+        }
+        guard.take()
+    };
+    if let Some(login) = login {
+        kill_process_tree(login.pid).await;
+    }
+    Ok(())
+}
+
+async fn kill_process_tree(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut cmd = TokioCommand::new("taskkill");
+        cmd.args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        let _ = cmd.status().await;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = TokioCommand::new("kill")
+            .args(["-9", &pid.to_string()])
+            .status()
+            .await;
+    }
+}
+
+/// Logout from Telegram (current namespace, or the one supplied by the UI).
+#[tauri::command]
+async fn telegram_logout(app: AppHandle, namespace: Option<String>) -> Result<(), String> {
     let state = app.state::<AppState>();
     let downloader = state
         .telegram_downloader
-        .get_or_try_init(|| async { TelegramDownloader::new().map_err(|e| e.to_string()) })
+        .get_or_try_init(|| async {
+            TelegramDownloader::new_with_namespace(current_telegram_namespace(&app))
+                .map_err(|e| e.to_string())
+        })
         .await?;
 
-    let _ = downloader.tdln_logout().await.map_err(|e| e.to_string())?;
-
-    // Clear auth state
-    {
-        let mut auth = state.telegram_auth.lock().unwrap();
-        *auth = Some(TelegramAuthState {
-            is_logged_in: false,
-            phone_number: None,
-            namespace: "default".to_string(),
-        });
+    let mut namespace_changed = false;
+    if let Some(namespace) = namespace.filter(|value| !value.trim().is_empty()) {
+        let namespace = namespace.trim().to_string();
+        downloader.set_namespace(namespace.clone()).await;
+        *state
+            .telegram_namespace
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = namespace;
+        namespace_changed = true;
     }
 
+    downloader.tdln_logout().await.map_err(|e| e.to_string())?;
+    if namespace_changed {
+        persist_settings(&app);
+    }
     Ok(())
+}
+
+/// Persist which tdln namespace future Telegram downloads should use.
+#[tauri::command]
+async fn set_telegram_namespace(app: AppHandle, namespace: String) -> Result<Settings, String> {
+    let namespace = namespace.trim();
+    let namespace = if namespace.is_empty() {
+        "default".to_string()
+    } else {
+        namespace.to_string()
+    };
+
+    let state = app.state::<AppState>();
+    *state
+        .telegram_namespace
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = namespace.clone();
+    if let Some(downloader) = state.telegram_downloader.get() {
+        downloader.set_namespace(namespace).await;
+    }
+    persist_settings(&app);
+    Ok(settings_payload(&app))
 }
 
 /// Set Telegram temporary directory
@@ -2497,6 +2817,11 @@ fn main() {
                 .browser_home
                 .and_then(|home| normalize_home_input(&home).ok())
                 .filter(|home| !home.is_empty());
+            let telegram_namespace = stored
+                .telegram_namespace
+                .map(|namespace| namespace.trim().to_string())
+                .filter(|namespace| !namespace.is_empty())
+                .unwrap_or_else(|| "default".to_string());
 
             let engine = Downloader::with_user_agent(USER_AGENT)?;
             app.manage(AppState {
@@ -2514,7 +2839,9 @@ fn main() {
                 pending_seq: AtomicU64::new(1),
                 telegram_downloader: Arc::new(tokio::sync::OnceCell::new()),
                 mega_downloader: Arc::new(tokio::sync::OnceCell::new()),
-                telegram_auth: Arc::new(Mutex::new(None)),
+                telegram_namespace: Mutex::new(telegram_namespace),
+                telegram_login: Arc::new(tokio::sync::Mutex::new(None)),
+                telegram_login_seq: AtomicU64::new(1),
                 telegram_temp_dir: Arc::new(Mutex::new(None)),
                 pending_telegram_picker: Mutex::new(None),
                 pending_mega_picker: Mutex::new(None),
@@ -2523,7 +2850,8 @@ fn main() {
             // Initialize Telegram downloader
             let app_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
-                if let Ok(downloader) = TelegramDownloader::new() {
+                let namespace = current_telegram_namespace(&app_handle);
+                if let Ok(downloader) = TelegramDownloader::new_with_namespace(namespace) {
                     let _ = app_handle
                         .state::<AppState>()
                         .telegram_downloader
@@ -2583,8 +2911,11 @@ fn main() {
             open_mega_picker,
             get_pending_mega_picker,
             get_telegram_auth_status,
-            telegram_login,
+            telegram_login_start,
+            telegram_login_input,
+            telegram_login_cancel,
             telegram_logout,
+            set_telegram_namespace,
             set_telegram_temp_dir,
             get_telegram_temp_dir
         ])

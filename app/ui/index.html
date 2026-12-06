@@ -24,6 +24,14 @@
           </div>
         </div>
         <div class="topbar-actions">
+          <button id="telegram-account" class="ghost browse-btn" title="Telegram account and login">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"
+              stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 4 3 11l6 2.5L11 20l3.5-4.5L20 18 21 4Z" />
+              <path d="m9 13.5 8-7" />
+            </svg>
+            <span id="telegram-account-label">Telegram</span>
+          </button>
           <button id="browse" class="ghost browse-btn" title="Open the built-in browser">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"
               stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -136,6 +144,90 @@
       </div>
 
       <div id="toast" class="toast" role="status" aria-live="polite"></div>
+    </div>
+
+    <div id="tg-modal" class="modal" hidden>
+      <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="tg-title">
+        <header class="modal-head">
+          <div>
+            <h2 id="tg-title">Telegram account</h2>
+            <p id="tg-status">Checking account…</p>
+          </div>
+          <button id="tg-close" class="modal-close" type="button" aria-label="Close">×</button>
+        </header>
+
+        <div id="tg-signed-in" class="tg-signed" hidden>
+          <div class="tg-account-row">
+            <div id="tg-avatar" class="tg-avatar">T</div>
+            <div class="tg-account-text">
+              <strong id="tg-name">Signed in</strong>
+              <p id="tg-username"></p>
+            </div>
+          </div>
+          <p class="tg-hint">
+            Public channels download without an account. Private or restricted chats need a
+            signed-in account. Telegram downloads use the namespace shown here.
+          </p>
+          <button id="tg-logout" class="ghost danger" type="button">Log out</button>
+          <div class="tg-divider"><span>or add another account</span></div>
+        </div>
+
+        <div id="tg-login" class="tg-login">
+          <label class="tg-label" for="tg-namespace">Account namespace</label>
+          <input id="tg-namespace" type="text" value="default" spellcheck="false" autocomplete="off" />
+          <p class="tg-hint">
+            Keep <code>default</code> unless you want a separate account. Downloads use the
+            selected namespace.
+          </p>
+
+          <div class="tg-methods">
+            <button class="tg-method" type="button" data-method="qr">Sign in with QR</button>
+            <button class="tg-method" type="button" data-method="code">Login with phone code</button>
+            <button class="tg-method" type="button" data-method="desktop">Import Telegram Desktop</button>
+          </div>
+
+          <div id="tg-code-fields" class="tg-fields" hidden>
+            <label class="tg-label" for="tg-phone">Phone number (international format)</label>
+            <input id="tg-phone" type="tel" placeholder="+1 555 0100" autocomplete="off" />
+            <button id="tg-code-start" class="primary" type="button">Send login code</button>
+          </div>
+
+          <div id="tg-desktop-fields" class="tg-fields" hidden>
+            <label class="tg-label" for="tg-desktop-path">Telegram Desktop / tdata folder</label>
+            <div class="tg-path-row">
+              <input id="tg-desktop-path" type="text" spellcheck="false" autocomplete="off"
+                placeholder="C:\Users\you\AppData\Roaming\Telegram Desktop\tdata" />
+              <button id="tg-desktop-browse" class="ghost" type="button">Browse</button>
+            </div>
+            <label class="tg-label" for="tg-desktop-passcode">Desktop passcode (optional)</label>
+            <input id="tg-desktop-passcode" type="password" autocomplete="off" />
+            <button id="tg-desktop-start" class="primary" type="button">Import session</button>
+          </div>
+
+          <div id="tg-running" class="tg-running" hidden>
+            <div class="tg-running-head">
+              <span id="tg-running-label">Waiting for Telegram…</span>
+              <span class="spinner" aria-hidden="true"></span>
+            </div>
+            <pre id="tg-output" class="tg-output"></pre>
+            <div id="tg-code-submit" class="tg-fields" hidden>
+              <label class="tg-label" for="tg-code">Login code or 2FA password</label>
+              <div class="tg-path-row">
+                <input id="tg-code" type="text" autocomplete="one-time-code"
+                  placeholder="code from Telegram" />
+                <button id="tg-submit" class="primary" type="button">Submit</button>
+              </div>
+            </div>
+            <p id="tg-qr-hint" class="tg-hint" hidden>
+              Scan with Telegram → Settings → Devices → Link Desktop Device. The code refreshes
+              automatically; keep this window open.
+            </p>
+            <button id="tg-cancel" class="ghost" type="button">Cancel</button>
+          </div>
+
+          <div id="tg-error" class="tg-error" hidden></div>
+        </div>
+      </div>
     </div>
     <script src="main.js"></script>
   </body>

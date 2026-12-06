@@ -354,3 +354,115 @@ button {
   font-weight: 600;
   color: var(--text-soft);
 }
+
+/* ---------- bookmarks bar (30px) ---------- */
+
+.bookmarks-bar {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  min-height: 30px;
+  padding: 0 9px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-2);
+  overflow: hidden;
+}
+
+.bookmarks-label {
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  width: 22px;
+  height: 22px;
+  color: var(--muted);
+}
+
+.bookmarks-label svg {
+  width: 13px;
+  height: 13px;
+}
+
+.bookmarks {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+
+.bookmarks::-webkit-scrollbar {
+  display: none;
+}
+
+.bookmark {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex: 0 0 auto;
+  max-width: 190px;
+  height: 23px;
+  padding: 0 4px 0 8px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-soft);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.bookmark:hover {
+  background: var(--surface-3);
+  border-color: var(--border);
+  color: var(--text);
+}
+
+.bookmark-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bookmark-remove {
+  display: grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  flex: 0 0 16px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  opacity: 0;
+}
+
+.bookmark:hover .bookmark-remove {
+  opacity: 1;
+}
+
+.bookmark-remove:hover {
+  background: var(--surface);
+  color: var(--danger);
+}
+
+.bookmark-remove svg {
+  width: 9px;
+  height: 9px;
+}
+
+.bookmarks-empty {
+  color: var(--muted);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+#bookmark-toggle[data-active="true"] {
+  color: var(--accent);
+}
+
+#bookmark-toggle[data-active="true"] svg {
+  fill: currentColor;
+}
