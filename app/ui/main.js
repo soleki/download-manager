@@ -27,6 +27,15 @@ const els = {
   countDone: document.getElementById("count-done"),
   totalSpeed: document.getElementById("total-speed"),
   browse: document.getElementById("browse"),
+  settingsBtn: document.getElementById("settings"),
+  settingsModal: document.getElementById("settings-modal"),
+  settingsClose: document.getElementById("settings-close"),
+  themeSwatches: [...document.querySelectorAll(".theme-swatch")],
+  startWithWindows: document.getElementById("start-with-windows"),
+  settingsVersion: document.getElementById("settings-version"),
+  settingsCheckUpdate: document.getElementById("settings-check-update"),
+  settingsOpenUpdate: document.getElementById("settings-open-update"),
+  settingsUpdateStatus: document.getElementById("settings-update-status"),
   telegramAccount: document.getElementById("telegram-account"),
   telegramAccountLabel: document.getElementById("telegram-account-label"),
   tgModal: document.getElementById("tg-modal"),
@@ -704,6 +713,17 @@ function toast(message, kind = "bad") {
   }, 4600);
 }
 
+function applyTheme(theme) {
+  const selected = window.DMTheme ? window.DMTheme.apply(theme) : "blue";
+  for (const button of els.themeSwatches) {
+    button.setAttribute(
+      "aria-pressed",
+      button.dataset.theme === selected ? "true" : "false",
+    );
+  }
+  return selected;
+}
+
 function applySettings(settings) {
   if (settings.downloadDir) {
     downloadDir = settings.downloadDir;
@@ -713,6 +733,11 @@ function applySettings(settings) {
   if (settings.bridgePort) {
     bridgePort = Number(settings.bridgePort) || 6801;
     els.bridgeLabel.textContent = `Bridge :${bridgePort}`;
+  }
+  applyTheme(settings.theme || "blue");
+  els.startWithWindows.checked = settings.startWithWindows === true;
+  if (settings.version) {
+    els.settingsVersion.textContent = settings.version;
   }
 }
 
@@ -1312,7 +1337,8 @@ async function refreshUpdate() {
     if (!info || !info.available || !info.url) {
       els.updateBtn.hidden = true;
       updateUrl = "";
-      return;
+      if (info && info.current) els.settingsVersion.textContent = info.current;
+      return info;
     }
     updateUrl = info.url;
     els.updateLabel.textContent = info.latest ? `Update ${info.latest}` : "Update";
@@ -1320,10 +1346,105 @@ async function refreshUpdate() {
       ? `Download Manager ${info.latest} is available — click to open the release page`
       : "A newer version is available — click to open the release page";
     els.updateBtn.hidden = false;
+    return info;
   } catch {
     els.updateBtn.hidden = true;
+    return null;
   }
 }
+
+function setUpdateStatus(message, kind = "") {
+  els.settingsUpdateStatus.textContent = message || "";
+  els.settingsUpdateStatus.className = `settings-status${kind ? ` ${kind}` : ""}`;
+}
+
+async function checkUpdateFromSettings() {
+  els.settingsCheckUpdate.disabled = true;
+  setUpdateStatus("Checking GitHub…");
+  try {
+    const info = await refreshUpdate();
+    if (!info) {
+      els.settingsOpenUpdate.hidden = true;
+      setUpdateStatus(
+        "Could not reach GitHub. Check your connection and try again.",
+        "bad",
+      );
+      return;
+    }
+    if (info.current) els.settingsVersion.textContent = info.current;
+    if (info.available && info.url) {
+      els.settingsOpenUpdate.hidden = false;
+      setUpdateStatus(`Version ${info.latest} is available.`, "ok");
+    } else {
+      els.settingsOpenUpdate.hidden = true;
+      setUpdateStatus(`You have the latest version (${info.current}).`);
+    }
+  } finally {
+    els.settingsCheckUpdate.disabled = false;
+  }
+}
+
+async function openSettings() {
+  els.settingsModal.hidden = false;
+  setUpdateStatus("");
+  try {
+    const settings = await invoke("get_settings");
+    applySettings(settings);
+  } catch (err) {
+    toast(errorText(err), "bad");
+  }
+  checkUpdateFromSettings();
+}
+
+function closeSettings() {
+  els.settingsModal.hidden = true;
+}
+
+for (const button of els.themeSwatches) {
+  button.addEventListener("click", async () => {
+    const previous = window.DMTheme ? window.DMTheme.current() : "blue";
+    const theme = button.dataset.theme;
+    applyTheme(theme);
+    try {
+      const settings = await invoke("set_theme", { theme });
+      applySettings(settings);
+    } catch (err) {
+      applyTheme(previous);
+      toast(errorText(err), "bad");
+    }
+  });
+}
+
+els.startWithWindows.addEventListener("change", async () => {
+  const enabled = els.startWithWindows.checked;
+  els.startWithWindows.disabled = true;
+  try {
+    const settings = await invoke("set_start_with_windows", { enabled });
+    applySettings(settings);
+    toast(
+      enabled
+        ? "Download Manager will start with Windows in the tray"
+        : "Start with Windows disabled",
+      "ok",
+    );
+  } catch (err) {
+    els.startWithWindows.checked = !enabled;
+    toast(errorText(err), "bad");
+  } finally {
+    els.startWithWindows.disabled = false;
+  }
+});
+
+els.settingsBtn.addEventListener("click", openSettings);
+els.settingsClose.addEventListener("click", closeSettings);
+els.settingsModal.addEventListener("click", (event) => {
+  if (event.target === els.settingsModal) closeSettings();
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && !els.settingsModal.hidden) closeSettings();
+});
+els.settingsCheckUpdate.addEventListener("click", checkUpdateFromSettings);
+els.settingsOpenUpdate.addEventListener("click", openUpdate);
 
 els.updateBtn.addEventListener("click", openUpdate);
 

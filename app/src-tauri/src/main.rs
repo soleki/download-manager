@@ -21,6 +21,9 @@ use dm_telegram::{PidCallback, TelegramDownloadOptions, TelegramDownloader, Tele
 use dm_torrent::{TorrentEngine, TorrentJob};
 use history::HistoryEntry;
 use serde::{Deserialize, Serialize};
+use tauri::image::Image;
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::webview::{DownloadEvent, PageLoadEvent, WebviewBuilder};
 use tauri::window::WindowBuilder;
 use tauri::{
@@ -35,6 +38,13 @@ use tower_http::cors::{Any, CorsLayer};
 
 /// Local port the browser extension talks to.
 const BRIDGE_PORT: u16 = 6801;
+
+/// Accent colors offered in Settings. The ids match `theme.css`.
+const THEMES: &[&str] = &["blue", "violet", "teal", "green", "amber", "rose"];
+
+/// Registry value used for "Start with Windows".
+#[cfg(windows)]
+const AUTOSTART_VALUE: &str = "DownloadManager";
 
 /// IDM-style download button injected into every tab of the built-in browser.
 /// The placeholders are replaced with the running app's bridge port and a
@@ -70,6 +80,10 @@ struct AppState {
     /// Lets the injected video-overlay script reach the local bridge without
     /// exposing the mutating endpoint to arbitrary web pages.
     bridge_token: String,
+    /// Accent color id from `THEMES`.
+    theme: Mutex<String>,
+    /// Whether the app is registered to launch with Windows.
+    start_with_windows: Mutex<bool>,
 }
 
 /// Payload for a pending Telegram or Mega picker window. The frontend fetches
@@ -147,6 +161,8 @@ struct Settings {
     browser_home: String,
     bridge_port: u16,
     telegram_namespace: String,
+    theme: String,
+    start_with_windows: bool,
     version: String,
 }
 
@@ -158,6 +174,10 @@ struct StoredSettings {
     browser_home: Option<String>,
     #[serde(default)]
     telegram_namespace: Option<String>,
+    #[serde(default)]
+    theme: Option<String>,
+    #[serde(default)]
+    start_with_windows: Option<bool>,
 }
 
 /// State for the multi-tab browser. Tab webviews are labelled
@@ -278,12 +298,38 @@ fn current_browser_home(app: &AppHandle) -> Option<String> {
     home.filter(|value| !value.trim().is_empty())
 }
 
+fn normalize_theme(value: &str) -> String {
+    let value = value.trim().to_ascii_lowercase();
+    if THEMES.contains(&value.as_str()) {
+        value
+    } else {
+        "blue".to_string()
+    }
+}
+
+fn current_theme(app: &AppHandle) -> String {
+    let st = app.state::<AppState>();
+    let theme = st.theme.lock().unwrap_or_else(|e| e.into_inner());
+    theme.clone()
+}
+
+fn current_start_with_windows(app: &AppHandle) -> bool {
+    let st = app.state::<AppState>();
+    let enabled = *st
+        .start_with_windows
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    enabled
+}
+
 fn settings_payload(app: &AppHandle) -> Settings {
     Settings {
         download_dir: current_download_dir(app).to_string_lossy().into_owned(),
         browser_home: current_browser_home(app).unwrap_or_default(),
         bridge_port: BRIDGE_PORT,
         telegram_namespace: current_telegram_namespace(app),
+        theme: current_theme(app),
+        start_with_windows: current_start_with_windows(app),
         version: env!("CARGO_PKG_VERSION").to_string(),
     }
 }
@@ -294,6 +340,8 @@ fn persist_settings(app: &AppHandle) {
         download_dir: Some(current_download_dir(app).to_string_lossy().into_owned()),
         browser_home: current_browser_home(app),
         telegram_namespace: Some(current_telegram_namespace(app)),
+        theme: Some(current_theme(app)),
+        start_with_windows: Some(current_start_with_windows(app)),
     };
     if let Ok(json) = serde_json::to_string_pretty(&stored) {
         let st = app.state::<AppState>();
@@ -1264,10 +1312,7 @@ fn build_video_formats(info: &YtDlpInfo, ffmpeg: bool) -> Vec<VideoFormatOption>
                 // Direct DASH files download much faster than fragmented HLS,
                 // and the highest bitrate is the stream YouTube itself calls
                 // "2160p" (VP9, 507.9 MiB) rather than the smaller AV1 file.
-                let direct = matches!(
-                    candidate.protocol.as_deref(),
-                    Some("https") | Some("http")
-                );
+                let direct = matches!(candidate.protocol.as_deref(), Some("https") | Some("http"));
                 (
                     direct as u8,
                     size as u8,
@@ -2765,6 +2810,77 @@ fn set_download_dir(app: AppHandle, path: String) -> Result<Settings, String> {
     }
     persist_settings(&app);
 
+    Ok(settings_payload(&app))
+}
+
+/// Add or remove the per-user Windows startup entry. The entry launches with
+/// `--tray`, so sign-in goes straight to the notification area.
+fn apply_autostart(enabled: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+        let mut cmd = std::process::Command::new("reg");
+        if enabled {
+            let exe = std::env::current_exe()
+                .map_err(|e| format!("Cannot locate the app executable: {e}"))?;
+            let command = format!("\"{}\" --tray", exe.display());
+            cmd.args([
+                "add",
+                RUN_KEY,
+                "/v",
+                AUTOSTART_VALUE,
+                "/t",
+                "REG_SZ",
+                "/d",
+                &command,
+                "/f",
+            ]);
+        } else {
+            cmd.args(["delete", RUN_KEY, "/v", AUTOSTART_VALUE, "/f"]);
+        }
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        let output = cmd
+            .output()
+            .map_err(|e| format!("Could not update the Windows startup setting: {e}"))?;
+        if enabled && !output.status.success() {
+            let detail = String::from_utf8_lossy(&output.stderr);
+            return Err(format!(
+                "Windows rejected the startup setting: {}",
+                detail.trim()
+            ));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if enabled {
+            return Err("Start with Windows is only supported on Windows".into());
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn set_theme(app: AppHandle, theme: String) -> Settings {
+    {
+        let st = app.state::<AppState>();
+        *st.theme.lock().unwrap_or_else(|e| e.into_inner()) = normalize_theme(&theme);
+    }
+    persist_settings(&app);
+    settings_payload(&app)
+}
+
+#[tauri::command]
+fn set_start_with_windows(app: AppHandle, enabled: bool) -> Result<Settings, String> {
+    apply_autostart(enabled)?;
+    {
+        let st = app.state::<AppState>();
+        *st.start_with_windows
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = enabled;
+    }
+    persist_settings(&app);
     Ok(settings_payload(&app))
 }
 
@@ -5399,6 +5515,52 @@ fn focus_main_window(app: &AppHandle) {
     }
 }
 
+/// True when Windows (or the user) started the app with a tray-only flag.
+fn launched_hidden() -> bool {
+    std::env::args().any(|arg| {
+        matches!(
+            arg.trim().to_ascii_lowercase().as_str(),
+            "--tray" | "--minimized" | "--hidden"
+        )
+    })
+}
+
+fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
+    let show = MenuItem::with_id(app, "show", "Show Download Manager", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show, &quit])?;
+
+    let icon = app
+        .default_window_icon()
+        .cloned()
+        .or_else(|| Image::from_bytes(include_bytes!("../icons/32x32.png")).ok());
+
+    let mut builder = TrayIconBuilder::with_id("main-tray")
+        .tooltip("Download Manager")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "show" => focus_main_window(app),
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                focus_main_window(tray.app_handle());
+            }
+        });
+    if let Some(icon) = icon {
+        builder = builder.icon(icon);
+    }
+    builder.build(app)?;
+    Ok(())
+}
+
 fn main() {
     let previous_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -5449,6 +5611,8 @@ fn main() {
                 .map(|namespace| namespace.trim().to_string())
                 .filter(|namespace| !namespace.is_empty())
                 .unwrap_or_else(|| "default".to_string());
+            let theme = normalize_theme(stored.theme.as_deref().unwrap_or("blue"));
+            let start_with_windows = stored.start_with_windows.unwrap_or(false);
 
             let engine = Downloader::with_user_agent(USER_AGENT)?;
             app.manage(AppState {
@@ -5473,6 +5637,8 @@ fn main() {
                 pending_telegram_picker: Mutex::new(None),
                 pending_mega_picker: Mutex::new(None),
                 bridge_token: make_bridge_token(),
+                theme: Mutex::new(theme),
+                start_with_windows: Mutex::new(start_with_windows),
             });
 
             // Initialize Telegram downloader
@@ -5500,6 +5666,40 @@ fn main() {
             });
 
             spawn_bridge(app.handle().clone());
+
+            // Re-point the startup entry at the current exe when the portable
+            // folder has been moved. Failures are harmless; the toggle still
+            // reports them when the user changes it.
+            if start_with_windows {
+                if let Err(error) = apply_autostart(true) {
+                    eprintln!("autostart: {error}");
+                }
+            }
+
+            let tray_ready = match setup_tray(app.handle()) {
+                Ok(()) => true,
+                Err(error) => {
+                    eprintln!("tray: {error}");
+                    false
+                }
+            };
+
+            if let Some(window) = app.get_webview_window("main") {
+                if tray_ready {
+                    let hide_window = window.clone();
+                    window.on_window_event(move |event| {
+                        if let WindowEvent::CloseRequested { api, .. } = event {
+                            // Keep downloads and the bridge alive in the tray.
+                            api.prevent_close();
+                            let _ = hide_window.hide();
+                        }
+                    });
+                }
+                if !launched_hidden() || !tray_ready {
+                    let _ = window.show();
+                    let _ = window.set_focus();
+                }
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -5510,6 +5710,8 @@ fn main() {
             remove_job,
             get_settings,
             set_download_dir,
+            set_theme,
+            set_start_with_windows,
             open_folder,
             open_file,
             reveal_path,

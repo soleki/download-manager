@@ -44,10 +44,14 @@ Download the newest files from
 
 - **Windows (portable):** `download-manager-windows-x64.zip` — unzip anywhere
   and run `download-manager.exe`. The zip also contains `tdln.exe` for Telegram.
-- **Chromium extension:** `download-manager-chromium.zip` — unzip, open
-  `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and
-  pick the unzipped folder. Works in Chrome, Edge, Brave, Opera, Vivaldi, and Arc.
-- **Firefox extension:** `download-manager-firefox.zip` — unzip, open
+- **Chromium extension (Chrome, Edge, Brave, Opera, Vivaldi, Arc):**
+  1. Unzip `download-manager-chromium.zip`.
+  2. Open `chrome://extensions`, `edge://extensions`, or `brave://extensions`.
+  3. Turn on **Developer mode** (top-right).
+  4. Click **Load unpacked** and select the unzipped folder (the one containing
+     `manifest.json`).
+  5. Pin **Download Manager Bridge** from the puzzle-piece menu.
+- **Firefox extension:** unzip `download-manager-firefox.zip`, open
   `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on**, and
   pick `manifest.json` inside the folder. Normal Firefox cannot permanently
   install unsigned add-ons; use the temporary add-on, sign it with the free AMO
@@ -64,9 +68,27 @@ Once installed, the app checks the latest GitHub release on launch and every six
 hours. **Nothing is shown when you are up to date.** When a newer tag exists, an
 **Update vX.Y.Z** button appears in the top bar next to **Browse**; clicking it
 opens that release page so you can download the new portable build and
-extensions.
+extensions. You can also open **Settings → Updates** at any time to see your
+current version and run **Check for updates** manually.
 
 Update checks are read-only and never download or run anything by themselves.
+
+## Settings
+
+Open **Settings** (the gear next to **Browse**) to change:
+
+- **Appearance** — six accent colors. The choice applies immediately to the main
+  window, download prompts, the built-in browser, and the Telegram/MEGA pickers.
+- **Start with Windows** — adds or removes the per-user startup entry. When it is
+  on, Windows launches the app minimized in the notification area instead of
+  showing the window.
+- **Updates** — current version, **Check for updates**, and the release-page
+  button when a newer version exists.
+
+The app now keeps a tray icon while it is running. Closing the main window hides
+it to the tray; use the tray icon to reopen it, or choose **Quit** from the tray
+menu to exit completely. Double-clicking the exe while the app is hidden focuses
+the existing window.
 
 ## Architecture
 

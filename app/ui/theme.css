@@ -1,0 +1,64 @@
+/* Accent-color presets. Loaded after the page styles so the selected theme
+   overrides the default blue without duplicating the rest of the palette. */
+
+:root[data-theme="violet"] {
+  --accent: #7c3aed;
+  --accent-soft: #f3e8ff;
+  --on-accent: #ffffff;
+}
+
+:root[data-theme="teal"] {
+  --accent: #0f766e;
+  --accent-soft: #ccfbf1;
+  --on-accent: #ffffff;
+}
+
+:root[data-theme="green"] {
+  --accent: #15803d;
+  --accent-soft: #dcfce7;
+  --on-accent: #ffffff;
+}
+
+:root[data-theme="amber"] {
+  --accent: #b45309;
+  --accent-soft: #fef3c7;
+  --on-accent: #ffffff;
+}
+
+:root[data-theme="rose"] {
+  --accent: #be123c;
+  --accent-soft: #ffe4e6;
+  --on-accent: #ffffff;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root[data-theme="violet"] {
+    --accent: #a78bfa;
+    --accent-soft: rgba(167, 139, 250, 0.14);
+    --on-accent: #0b1220;
+  }
+
+  :root[data-theme="teal"] {
+    --accent: #2dd4bf;
+    --accent-soft: rgba(45, 212, 191, 0.14);
+    --on-accent: #0b1220;
+  }
+
+  :root[data-theme="green"] {
+    --accent: #4ade80;
+    --accent-soft: rgba(74, 222, 128, 0.14);
+    --on-accent: #0b1220;
+  }
+
+  :root[data-theme="amber"] {
+    --accent: #fbbf24;
+    --accent-soft: rgba(251, 191, 36, 0.14);
+    --on-accent: #0b1220;
+  }
+
+  :root[data-theme="rose"] {
+    --accent: #fb7185;
+    --accent-soft: rgba(251, 113, 133, 0.14);
+    --on-accent: #0b1220;
+  }
+}

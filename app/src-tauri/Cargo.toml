@@ -10,7 +10,7 @@ rust-version.workspace = true
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = ["unstable"] }
+tauri = { version = "2", features = ["unstable", "tray-icon", "image-png"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
