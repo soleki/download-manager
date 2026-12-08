@@ -161,6 +161,20 @@ function formatSizeLabel(format) {
   return `${format.sizeApprox ? "~ " : ""}${formatBytes(format.size)}`;
 }
 
+function formatVideoSize(value) {
+  const bytes = Number(value) || 0;
+  if (bytes <= 0) return "";
+  const mib = bytes / (1024 * 1024);
+  if (mib >= 0.01) return `${mib.toFixed(2)} MB`;
+  return `${(bytes / 1024).toFixed(0)} KB`;
+}
+
+function formatBreakdown(format) {
+  if (!format || !format.videoSize || !format.size) return "";
+  if (Number(format.videoSize) >= Number(format.size)) return "";
+  return ` (${formatVideoSize(format.videoSize)} video)`;
+}
+
 function renderQuality(item) {
   const formats = Array.isArray(item.formats) ? item.formats : [];
   if (!item.video || formats.length === 0) {
@@ -177,7 +191,9 @@ function renderQuality(item) {
       const option = document.createElement("option");
       option.value = String(index);
       const size = formatSizeLabel(format);
-      option.textContent = size ? `${format.label} — ${size}` : format.label;
+      option.textContent = size
+        ? `${format.label} — ${size}${formatBreakdown(format)}`
+        : format.label;
       option.dataset.audio = format.audioOnly ? "1" : "";
       els.quality.appendChild(option);
     });

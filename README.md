@@ -177,13 +177,17 @@ probe resolves, and the dialog turns into a live progress view (bytes, percent,
 speed, and time left) without a second interaction.
 
 - **Video pages** wait for a quality choice: every resolution yt-dlp found plus
-  an MP3 row, each with its size when the site reports one. The filename
-  extension follows the selected format.
+  an MP3 row, each with its size (estimated sizes are marked `~`). The picker
+  prefers direct DASH streams, so the row shows the video stream size YouTube
+  reports as well as the combined total after the audio track is added. The
+  filename extension follows the selected format.
 - **Duplicate names** show a warning and the exact name that will be used
   (`name (1).ext`). **Download anyway** proceeds; the original file is kept.
-- **Cancel & delete** stops the transfer and removes the partial file, its
-  `.dmstate` resume sidecar, and any yt-dlp fragments. Completed files are
-  never deleted by the dialog.
+- **Cancel** stops the transfer but keeps the job row and its partial or
+  finished format files. Nothing is deleted until you remove the job from the
+  main window and confirm the file deletion.
+- Closing the dialog with **X** or **Escape** only hides it; the transfer keeps
+  running and can be reopened from the main window.
 - When the transfer finishes the dialog shows the saved path and closes itself.
 
 Queued downloads are shown one at a time with a counter. If the server rejects a
@@ -249,9 +253,12 @@ media) run through `yt-dlp`, which handles site extractors, playlists, and
 separate video/audio streams. The app looks for `yt-dlp` next to the executable,
 then in the app data `bin` folder, and downloads the platform build from the
 official GitHub releases on first use. When `ffmpeg` is available (next to the
-executable or on `PATH`) the streams are merged to MP4 up to 1080p; without it
-the best single MP4/WebM stream is saved. Video jobs show progress, speed, and
-ETA, support pause/resume, and appear in History with source `video`.
+executable or on `PATH`) the streams are merged to MP4; without it the best
+single MP4/WebM stream is saved. Downloads use ranged chunks, which avoids
+YouTube's per-connection throttling and is several times faster than a single
+long request. Video jobs show progress, speed, and ETA, support pause/resume, and
+appear in History with source `video`. The extension's floating video button is
+off by default and can be enabled from its popup.
 
 Direct media URLs still use the segmented HTTP engine. Streams that return an
 HTML page (expired links, file-viewer pages, ad redirects) are rejected instead

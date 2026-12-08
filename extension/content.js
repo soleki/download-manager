@@ -15,6 +15,9 @@
   let hoverVideo = null;
   const bound = new WeakSet();
   let resetTimer = null;
+  // Hidden by default: most people use the toolbar popup or the right-click
+  // menu. The popup can turn the floating button back on.
+  let overlayEnabled = false;
 
   const ICON_DOWNLOAD =
     '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v11"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg>';
@@ -22,6 +25,7 @@
     '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="m5 13 4 4L19 7"/></svg>';
 
   function buildUi() {
+    if (!overlayEnabled) return;
     if (host && host.isConnected) return;
     host = document.createElement("div");
     host.id = HOST_ID;
@@ -119,6 +123,10 @@
   }
 
   function updatePosition() {
+    if (!overlayEnabled) {
+      if (button) button.style.display = "none";
+      return;
+    }
     buildUi();
     if (!button) return;
 
@@ -187,7 +195,46 @@
     }
   }
 
+  function applyOverlaySetting(enabled) {
+    overlayEnabled = enabled === true;
+    if (!overlayEnabled) {
+      if (button) button.style.display = "none";
+      return;
+    }
+    buildUi();
+    updatePosition();
+  }
+
+  function loadOverlaySetting() {
+    const defaults = { showOverlay: false };
+    try {
+      if (isFirefox) {
+        api.storage.local.get(defaults).then(
+          (stored) => applyOverlaySetting(stored && stored.showOverlay),
+          () => applyOverlaySetting(false),
+        );
+      } else {
+        api.storage.local.get(defaults, (stored) => {
+          void api.runtime.lastError;
+          applyOverlaySetting(stored && stored.showOverlay);
+        });
+      }
+    } catch {
+      applyOverlaySetting(false);
+    }
+    try {
+      api.storage.onChanged.addListener((changes, area) => {
+        if (area === "local" && changes.showOverlay) {
+          applyOverlaySetting(changes.showOverlay.newValue);
+        }
+      });
+    } catch {
+      /* storage events are best-effort */
+    }
+  }
+
   function start() {
+    loadOverlaySetting();
     buildUi();
     scan(document.documentElement || document.body);
 

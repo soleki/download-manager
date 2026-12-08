@@ -42,6 +42,7 @@ const els = {
   media: document.getElementById("media"),
   port: document.getElementById("port"),
   intercept: document.getElementById("intercept"),
+  overlay: document.getElementById("overlay"),
 };
 
 let tabUrl = "";
@@ -160,15 +161,21 @@ async function loadMedia() {
 }
 
 async function loadSettings() {
-  const defaults = { bridgePort: 6801, interceptDownloads: true };
+  const defaults = {
+    bridgePort: 6801,
+    interceptDownloads: true,
+    showOverlay: false,
+  };
   try {
     const stored = await call(api.storage.local, "get", defaults);
     const settings = { ...defaults, ...(stored || {}) };
     els.port.value = settings.bridgePort;
     els.intercept.checked = settings.interceptDownloads !== false;
+    els.overlay.checked = settings.showOverlay === true;
   } catch {
     els.port.value = defaults.bridgePort;
     els.intercept.checked = true;
+    els.overlay.checked = false;
   }
 }
 
@@ -184,12 +191,19 @@ async function saveIntercept() {
   await call(api.storage.local, "set", { interceptDownloads: els.intercept.checked });
 }
 
+async function saveOverlay() {
+  await call(api.storage.local, "set", { showOverlay: els.overlay.checked });
+}
+
 els.sendPage.addEventListener("click", sendThisPage);
 els.port.addEventListener("change", () => {
   savePort().catch(() => setStatus("Could not save the port.", "bad"));
 });
 els.intercept.addEventListener("change", () => {
   saveIntercept().catch(() => setStatus("Could not save the setting.", "bad"));
+});
+els.overlay.addEventListener("change", () => {
+  saveOverlay().catch(() => setStatus("Could not save the setting.", "bad"));
 });
 
 (async function init() {

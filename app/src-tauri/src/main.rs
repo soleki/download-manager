@@ -1093,6 +1093,9 @@ struct YtDlpMediaFormat {
     filesize_approx: Option<u64>,
     #[serde(default)]
     tbr: Option<f64>,
+    /// `https` for direct DASH files, `m3u8_native` for fragmented HLS.
+    #[serde(default)]
+    protocol: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1127,6 +1130,9 @@ struct VideoFormatOption {
     height: Option<u32>,
     ext: String,
     size: Option<u64>,
+    /// Size of the video stream alone when audio is a separate track, so the
+    /// picker can show the same number YouTube displays next to the quality.
+    video_size: Option<u64>,
     /// The size comes from `filesize_approx` or a bitrate estimate.
     size_approx: bool,
     audio_only: bool,
@@ -1238,7 +1244,8 @@ fn build_video_formats(info: &YtDlpInfo, ffmpeg: bool) -> Vec<VideoFormatOption>
             let score = |candidate: &YtDlpMediaFormat| {
                 let codec = candidate.vcodec.as_deref().unwrap_or("");
                 // H.264/AV1 in MP4 merge cleanly with the M4A audio track;
-                // VP9 usually forces a MKV container.
+                // VP9 also remuxes into MP4 when ffmpeg is present. Prefer the
+                // codec only when the bitrates are equal.
                 let codec_rank = if codec.starts_with("avc1") {
                     3
                 } else if codec.starts_with("av01") {
@@ -1254,11 +1261,19 @@ fn build_video_formats(info: &YtDlpInfo, ffmpeg: bool) -> Vec<VideoFormatOption>
                     _ => 0,
                 };
                 let size = estimated_size(candidate, info.duration).is_some();
+                // Direct DASH files download much faster than fragmented HLS,
+                // and the highest bitrate is the stream YouTube itself calls
+                // "2160p" (VP9, 507.9 MiB) rather than the smaller AV1 file.
+                let direct = matches!(
+                    candidate.protocol.as_deref(),
+                    Some("https") | Some("http")
+                );
                 (
-                    codec_rank,
+                    direct as u8,
                     size as u8,
-                    ext_rank,
                     (candidate.tbr.unwrap_or(0.0) * 10.0) as u64,
+                    codec_rank,
+                    ext_rank,
                 )
             };
             score(format) > score(current)
@@ -1294,7 +1309,7 @@ fn build_video_formats(info: &YtDlpInfo, ffmpeg: bool) -> Vec<VideoFormatOption>
             match (video_size, audio_size) {
                 (Some(video), Some(audio)) => (
                     Some(video.saturating_add(audio)),
-                    approximate(format) || audio_approx || audio_hint.is_some(),
+                    approximate(format) || audio_approx,
                 ),
                 (Some(video), None) => (Some(video), true),
                 (None, _) => (None, true),
@@ -1312,6 +1327,11 @@ fn build_video_formats(info: &YtDlpInfo, ffmpeg: bool) -> Vec<VideoFormatOption>
             height: Some(*height),
             ext,
             size,
+            video_size: if has_audio || !ffmpeg {
+                None
+            } else {
+                video_size
+            },
             size_approx,
             audio_only: false,
         });
@@ -1334,6 +1354,7 @@ fn build_video_formats(info: &YtDlpInfo, ffmpeg: bool) -> Vec<VideoFormatOption>
             height: None,
             ext,
             size: audio_size,
+            video_size: None,
             size_approx: audio_approx,
             audio_only: true,
         });
@@ -1438,6 +1459,25 @@ fn clean_tool_error(text: &str) -> String {
         .find(|line| !line.trim().is_empty())
         .unwrap_or(trimmed);
     line.trim_start_matches("ERROR: ").trim().to_string()
+}
+
+/// Pull the `[video-id]` marker out of a dialog-provided filename. The marker
+/// was produced by an earlier yt-dlp lookup, so it lets the download start
+/// without resolving the same metadata again.
+fn video_marker_from_filename(name: &str) -> Option<String> {
+    let stem = Path::new(name).file_stem()?.to_str()?;
+    let start = stem.rfind('[')?;
+    let end = stem[start..].find(']')? + start;
+    let id = stem.get(start + 1..end)?;
+    if (6..=32).contains(&id.len())
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        Some(id.to_string())
+    } else {
+        None
+    }
 }
 
 /// Extract the stream size from a yt-dlp progress line such as
@@ -1581,13 +1621,22 @@ async fn spawn_yt_dlp(
         }
     });
 
-    let info = match yt_dlp_info(&binary, &url, &selector).await {
-        Ok(info) => Some(info),
-        Err(error) => {
-            // Metadata can fail on sites that only resolve during the actual
-            // download. Keep going; the download step reports the real error.
-            eprintln!("yt-dlp info: {error}");
-            None
+    // The dialog already resolved this video and its filename carries the id
+    // marker, so skip the second metadata call that would delay the transfer
+    // by several seconds. Fall back to yt-dlp when the name has no marker.
+    let known_marker = filename.as_deref().and_then(video_marker_from_filename);
+    let info = if known_marker.is_some() {
+        None
+    } else {
+        match yt_dlp_info(&binary, &url, &selector).await {
+            Ok(info) => Some(info),
+            Err(error) => {
+                // Metadata can fail on sites that only resolve during the
+                // actual download. Keep going; the download step reports the
+                // real error.
+                eprintln!("yt-dlp info: {error}");
+                None
+            }
         }
     };
 
@@ -1603,7 +1652,7 @@ async fn spawn_yt_dlp(
         return Ok(());
     }
 
-    let marker = info.as_ref().and_then(|info| info.id.clone());
+    let marker = known_marker.or_else(|| info.as_ref().and_then(|info| info.id.clone()));
     let title = info
         .as_ref()
         .and_then(|info| info.title.clone())
@@ -1646,8 +1695,12 @@ async fn spawn_yt_dlp(
         .arg("--newline")
         .arg("--retries")
         .arg("3")
+        // YouTube throttles a single long connection. Splitting the request
+        // into ranged chunks is several times faster (and still resumable).
+        .arg("--http-chunk-size")
+        .arg("10M")
         .arg("--concurrent-fragments")
-        .arg("4")
+        .arg("16")
         .arg("-f")
         .arg(&selector);
     if audio_only && ffmpeg {

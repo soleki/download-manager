@@ -122,10 +122,12 @@ Firefox requires `browser_specific_settings.gecko.id`; this build uses
   app's IDM-style confirmation dialog (link, filename, category, save folder)
   before the engine starts; nothing is written until you press **Start
   Download**.
-- **Video download button** — every page gets a small dark download button in
-  the top-right corner of a playing video (or a hovered video). Click it to send
-  the direct media URL to the app. If the page hides the real stream URL, the
-  page URL is sent instead and the app probes it.
+- **Video download button** — off by default. Turn on **Show download button
+  on videos** in the popup if you want the small dark button in the top-right
+  corner of a playing (or hovered) video. Click it to send the direct media URL
+  to the app. If the page hides the real stream URL, the page URL is sent
+  instead and the app probes it. The right-click menu and the popup's media list
+  work whether or not this button is shown.
 - **Telegram and MEGA links** — forwarding a `t.me/...` or `mega.nz/...` link
   opens the app's file picker instead of a plain download.
 - **Bridge port** — must match the app's bridge port (default `6801`).
@@ -166,6 +168,8 @@ it in the app dialog.
   *Download files and read or modify the browser's download history*; if not,
   remove and reload the add-on, then allow it.
 - **Firefox doesn't respond** — reload the temporary add-on after rebuilding.
-- **No video button** — the button appears only for `<video>` elements that are
-  playing or hovered, and only in the top-level page or iframes the browser
-  exposes. Refresh after installing or updating the extension.
+- **No video button** — it is hidden by default. Open the popup and enable
+  **Show download button on videos**. When enabled, it appears only for
+  `<video>` elements that are playing or hovered, and only in the top-level page
+  or iframes the browser exposes. Refresh after installing or updating the
+  extension.
