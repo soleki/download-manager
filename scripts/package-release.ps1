@@ -1,11 +1,18 @@
 # Build the files attached to a GitHub release:
-#   release/download-manager-windows-x64.zip   (app + tdln + yt-dlp + ffmpeg + docs)
+#   release/download-manager-windows-x64.zip   (single exe with tdln + yt-dlp + ffmpeg embedded, plus docs)
 #   release/download-manager-chromium.zip
 #   release/download-manager-firefox.zip
 #
+# The Windows build is a single self-contained executable: yt-dlp (video site
+# extraction), ffmpeg (merging separate video/audio streams), and tdln
+# (Telegram MTProto client) are gzipped into app\src-tauri\tools\ and linked
+# into the exe with the `embed-tools` feature. On first use the app unpacks
+# them into its app-data bin folder.
+#
 # Usage:
 #   powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\package-release.ps1
-# Add -SkipBuild to reuse the current target\release binary.
+# Add -SkipBuild to reuse the current target\release binary (it must already
+# have been built with --features embed-tools).
 
 param(
     [switch]$SkipBuild
@@ -17,56 +24,31 @@ $repo = Split-Path -Parent $PSScriptRoot
 $releaseDir = Join-Path $repo "release"
 $appDir = Join-Path $releaseDir "download-manager-windows-x64"
 $appExe = Join-Path $repo "target\release\download-manager.exe"
-$tdln = Join-Path $repo "telegram download\tdln.exe"
+$toolsDir = Join-Path $repo "app\src-tauri\tools"
 
-if (-not $SkipBuild) {
-    Push-Location $repo
+function Compress-Gzip([string]$Source, [string]$Dest) {
+    $inStream = [IO.FileStream]::new($Source, [IO.FileMode]::Open, [IO.FileAccess]::Read)
     try {
-        cargo build --release -p download-manager
-    }
-    finally {
-        Pop-Location
-    }
+        $outStream = [IO.FileStream]::new($Dest, [IO.FileMode]::Create, [IO.FileAccess]::Write)
+        try {
+            $gzip = [IO.Compression.GZipStream]::new($outStream, [IO.Compression.CompressionLevel]::Optimal)
+            try { $inStream.CopyTo($gzip) } finally { $gzip.Dispose() }
+        } finally { $outStream.Dispose() }
+    } finally { $inStream.Dispose() }
 }
 
-if (-not (Test-Path $appExe)) {
-    throw "Missing app binary: $appExe (run without -SkipBuild)"
-}
-
-Write-Host "Building browser extensions..."
-powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repo "extension\build.ps1") -Zip
-
-if (Test-Path $releaseDir) {
-    Remove-Item -Recurse -Force $releaseDir
-}
-New-Item -ItemType Directory -Force $appDir | Out-Null
-
-Copy-Item $appExe $appDir
-Copy-Item (Join-Path $repo "README.md") $appDir
-Copy-Item (Join-Path $repo "LICENSE") $appDir
-if (Test-Path $tdln) {
-    Copy-Item $tdln $appDir
-}
-else {
-    Write-Warning "tdln.exe not found; Telegram downloads will need it on PATH."
-}
-
-# YouTube/video downloads need yt-dlp to resolve streams and ffmpeg to merge
-# YouTube's separate video+audio tracks. Bundle both next to the executable
-# so a fresh portable install works without PATH setup or first-run
-# downloads (which can stall on slow connections).
+# --- Resolve the helper tools to embed ------------------------------------
+# yt-dlp: video-page extraction (YouTube, Facebook, Instagram, ...).
 $ytDlp = Join-Path $repo "target\release\yt-dlp.exe"
 if (-not (Test-Path $ytDlp)) {
     Write-Host "Downloading yt-dlp.exe..."
     Invoke-WebRequest "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe" -OutFile $ytDlp
 }
-if (Test-Path $ytDlp) {
-    Copy-Item $ytDlp $appDir
-}
-else {
-    Write-Warning "yt-dlp.exe not found; the app will download it on first video use."
+if (-not (Test-Path $ytDlp)) {
+    throw "yt-dlp.exe not found and could not be downloaded; cannot build the single-file exe."
 }
 
+# ffmpeg: merges YouTube's separate video/audio streams and converts audio.
 $ffmpeg = $null
 if ($env:DM_FFMPEG -and (Test-Path $env:DM_FFMPEG)) {
     $ffmpeg = $env:DM_FFMPEG
@@ -89,13 +71,53 @@ if (-not $ffmpeg) {
     $found = Get-ChildItem (Join-Path $extractPath "**\bin\ffmpeg.exe") -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($found) { $ffmpeg = $found.FullName }
 }
-if ($ffmpeg -and (Test-Path $ffmpeg)) {
-    Copy-Item $ffmpeg $appDir
-    Write-Host "Bundled ffmpeg: $ffmpeg"
+if (-not ($ffmpeg -and (Test-Path $ffmpeg))) {
+    throw "ffmpeg.exe not found; cannot build the single-file exe."
 }
-else {
-    Write-Warning "ffmpeg.exe not found; the app will download it on first video use (video options need it to merge streams)."
+Write-Host "Embedding ffmpeg: $ffmpeg"
+
+# tdln: Telegram MTProto client used by the dm-telegram wrapper crate.
+$tdln = Join-Path $repo "telegram download\tdln.exe"
+if (-not (Test-Path $tdln)) {
+    throw "tdln.exe not found at $tdln; cannot build the single-file exe."
 }
+
+New-Item -ItemType Directory -Force $toolsDir | Out-Null
+Compress-Gzip $ytDlp (Join-Path $toolsDir "yt-dlp.exe.gz")
+Compress-Gzip $ffmpeg (Join-Path $toolsDir "ffmpeg.exe.gz")
+Compress-Gzip $tdln (Join-Path $toolsDir "tdln.exe.gz")
+Write-Host "Embedded tools payloads written to $toolsDir"
+
+# --- Build the single-file exe --------------------------------------------
+if (-not $SkipBuild) {
+    Push-Location $repo
+    try {
+        cargo build --release -p download-manager --features embed-tools
+        if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+    }
+    finally {
+        Pop-Location
+    }
+}
+
+if (-not (Test-Path $appExe)) {
+    throw "Missing app binary: $appExe (run without -SkipBuild)"
+}
+if ((Get-Item $appExe).Length -lt 40MB) {
+    Write-Warning "download-manager.exe is only $((Get-Item $appExe).Length / 1MB) MB; it was probably built without --features embed-tools, so the tools will not be embedded."
+}
+
+Write-Host "Building browser extensions..."
+powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repo "extension\build.ps1") -Zip
+
+if (Test-Path $releaseDir) {
+    Remove-Item -Recurse -Force $releaseDir
+}
+New-Item -ItemType Directory -Force $appDir | Out-Null
+
+Copy-Item $appExe $appDir
+Copy-Item (Join-Path $repo "README.md") $appDir
+Copy-Item (Join-Path $repo "LICENSE") $appDir
 
 $zip = Join-Path $releaseDir "download-manager-windows-x64.zip"
 Compress-Archive -Path (Join-Path $appDir "*") -DestinationPath $zip

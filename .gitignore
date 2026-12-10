@@ -12,6 +12,7 @@ dist/
 telegram download/
 mega download/
 .tmp-test/
+app/src-tauri/tools/
 
 # Tauri generated schemas
 app/src-tauri/gen/schemas/

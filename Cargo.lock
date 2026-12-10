@@ -1183,7 +1183,7 @@ dependencies = [
 
 [[package]]
 name = "dm-engine"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "axum",
  "bytes",
@@ -1204,7 +1204,7 @@ dependencies = [
 
 [[package]]
 name = "dm-mega"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "aes",
  "base64 0.22.1",
@@ -1220,7 +1220,7 @@ dependencies = [
 
 [[package]]
 name = "dm-telegram"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -1231,7 +1231,7 @@ dependencies = [
 
 [[package]]
 name = "dm-torrent"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "librqbit",
  "serde",
@@ -1268,13 +1268,14 @@ dependencies = [
 
 [[package]]
 name = "download-manager"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "axum",
  "dm-engine",
  "dm-mega",
  "dm-telegram",
  "dm-torrent",
+ "flate2",
  "reqwest 0.12.28",
  "serde",
  "serde_json",

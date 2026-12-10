@@ -43,9 +43,10 @@ Download the newest files from
 [**github.com/soleki/download-manager/releases**](https://github.com/soleki/download-manager/releases):
 
 - **Windows (portable):** `download-manager-windows-x64.zip` — unzip anywhere
-  and run `download-manager.exe`. The zip also contains `tdln.exe` for Telegram
-  and `yt-dlp.exe` + `ffmpeg.exe` for YouTube/video downloads — keep them next
-  to the executable.
+  and run `download-manager.exe`. It is a single self-contained executable:
+  the Telegram (`tdln`), video (`yt-dlp`), and stream-merging (`ffmpeg`)
+  helpers are embedded inside it and unpacked to the app-data folder on
+  first use. Nothing else needs to sit next to the exe or on `PATH`.
 - **Chromium extension (Chrome, Edge, Brave, Opera, Vivaldi, Arc):**
   1. Unzip `download-manager-chromium.zip`.
   2. Open `chrome://extensions`, `edge://extensions`, or `brave://extensions`.
@@ -256,11 +257,14 @@ lists the files found in the link, lets you select which ones to fetch, and
 chooses one destination folder. Completed files are added to History with source
 `telegram` or `mega`.
 
-Telegram support uses the `tdln` (TDL Next) binary: put `tdln.exe` on `PATH` or
-in `telegram download/`. When that folder is present, the build copies the
-binary next to the app executable. Use the Telegram login commands for private
-content; public posts work anonymously. Transient Telegram disconnects are
-retried automatically. Public MEGA file and folder links work without an account.
+Telegram support uses the `tdln` (TDL Next) binary, which implements the
+Telegram MTProto protocol (login, chat export, media download). The release
+build embeds it inside the executable and unpacks it to the app-data `bin`
+folder at startup; source builds look for it next to the app, in
+`telegram download/`, in the app-data `bin`, or on `PATH`. Use the Telegram
+login commands for private content; public posts work anonymously. Transient
+Telegram disconnects are retried automatically. Public MEGA file and folder
+links work without an account.
 
 MEGA support is implemented natively in Rust (`dm-mega`): it talks to the MEGA
 API and performs the same client-side AES key/attribute/content decryption used
@@ -274,17 +278,17 @@ preallocated files are measured through the `tdln` process write counters.
 
 Video links (and the download button the embedded browser/extension overlays on
 media) run through `yt-dlp`, which handles site extractors, playlists, and
-separate video/audio streams. The release zip bundles `yt-dlp.exe` and
-`ffmpeg.exe` next to the executable; the app also checks the app data `bin`
-folder and `PATH`, and downloads `yt-dlp` (and a static `ffmpeg`) from the
-official sources on first use when neither is present. With `ffmpeg` the
-separate video and audio streams are merged to MP4; without it only the
-audio track can be offered, and the picker says so. Downloads use ranged
-chunks, which avoids YouTube's per-connection throttling and is several times
-faster than a single long request. Video jobs show progress, speed, and ETA,
-support pause/resume, and appear in History with source `video`. The
-extension's floating video button is off by default and can be enabled from
-its popup.
+separate video/audio streams. The release exe embeds `yt-dlp.exe` and
+`ffmpeg.exe` and unpacks them to the app data `bin` folder on first use; the
+app also checks next to the executable and `PATH`, and (in source builds)
+downloads `yt-dlp` (and a static `ffmpeg`) from the official sources on first
+use when neither is present. With `ffmpeg` the separate video and audio
+streams are merged to MP4; without it only the audio track can be offered,
+and the picker says so. Downloads use ranged chunks, which avoids YouTube's
+per-connection throttling and is several times faster than a single long
+request. Video jobs show progress, speed, and ETA, support pause/resume, and
+appear in History with source `video`. The extension's floating video button
+is off by default and can be enabled from its popup.
 
 Direct media URLs still use the segmented HTTP engine. Streams that return an
 HTML page (expired links, file-viewer pages, ad redirects) are rejected instead

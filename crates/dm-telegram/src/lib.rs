@@ -287,6 +287,16 @@ impl TelegramDownloader {
             push(&root);
         }
 
+        // App-data bin: where the single-file build unpacks its embedded
+        // tdln (and where first-run downloads of the other tools live).
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            push(
+                &PathBuf::from(appdata)
+                    .join("com.downloadmanager.desktop")
+                    .join("bin"),
+            );
+        }
+
         for path in [
             "C:\\Program Files\\tdln\\tdln.exe",
             "C:\\Program Files (x86)\\tdln\\tdln.exe",
