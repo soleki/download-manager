@@ -1,5 +1,6 @@
 # Build the files attached to a GitHub release:
 #   release/download-manager-windows-x64.zip   (single exe with tdln + yt-dlp + ffmpeg embedded, plus docs)
+#   release/download-manager.exe               (the same exe, raw, for direct download)
 #   release/download-manager-chromium.zip
 #   release/download-manager-firefox.zip
 #
@@ -122,6 +123,11 @@ Copy-Item (Join-Path $repo "LICENSE") $appDir
 $zip = Join-Path $releaseDir "download-manager-windows-x64.zip"
 Compress-Archive -Path (Join-Path $appDir "*") -DestinationPath $zip
 Write-Host "Packaged $zip"
+
+# Also attach the bare executable so people can download and run it directly
+# without unzipping; the app is fully self-contained in the one file.
+Copy-Item $appExe (Join-Path $releaseDir "download-manager.exe")
+Write-Host "Copied raw exe to release folder"
 
 foreach ($target in @("chromium", "firefox")) {
     Copy-Item (Join-Path $repo "extension\dist\download-manager-$target.zip") $releaseDir
