@@ -34,6 +34,7 @@ const els = {
   startWithWindows: document.getElementById("start-with-windows"),
   settingsVersion: document.getElementById("settings-version"),
   settingsCheckUpdate: document.getElementById("settings-check-update"),
+  settingsInstallUpdate: document.getElementById("settings-install-update"),
   settingsOpenUpdate: document.getElementById("settings-open-update"),
   settingsUpdateStatus: document.getElementById("settings-update-status"),
   telegramAccount: document.getElementById("telegram-account"),
@@ -1364,6 +1365,7 @@ async function checkUpdateFromSettings() {
   try {
     const info = await refreshUpdate();
     if (!info) {
+      els.settingsInstallUpdate.hidden = true;
       els.settingsOpenUpdate.hidden = true;
       setUpdateStatus(
         "Could not reach GitHub. Check your connection and try again.",
@@ -1373,13 +1375,33 @@ async function checkUpdateFromSettings() {
     }
     if (info.current) els.settingsVersion.textContent = info.current;
     if (info.available && info.url) {
+      // Prefer the in-app installer; the release page stays as a fallback.
+      els.settingsInstallUpdate.hidden = !info.assetUrl;
       els.settingsOpenUpdate.hidden = false;
       setUpdateStatus(`Version ${info.latest} is available.`, "ok");
     } else {
+      els.settingsInstallUpdate.hidden = true;
       els.settingsOpenUpdate.hidden = true;
       setUpdateStatus(`You have the latest version (${info.current}).`);
     }
   } finally {
+    els.settingsCheckUpdate.disabled = false;
+  }
+}
+
+async function installUpdate() {
+  els.settingsInstallUpdate.disabled = true;
+  els.settingsCheckUpdate.disabled = true;
+  setUpdateStatus("Downloading update…");
+  try {
+    // On success the backend installs the new exe and exits the app (a helper
+    // script swaps the file and relaunches), so this promise may never
+    // resolve — the catch below only matters for real failures.
+    await invoke("download_and_install_update");
+    setUpdateStatus("Update installed. Restarting…", "ok");
+  } catch (err) {
+    setUpdateStatus(errorText(err), "bad");
+    els.settingsInstallUpdate.disabled = false;
     els.settingsCheckUpdate.disabled = false;
   }
 }
@@ -1444,9 +1466,12 @@ document.addEventListener("keydown", (event) => {
   if (event.key === "Escape" && !els.settingsModal.hidden) closeSettings();
 });
 els.settingsCheckUpdate.addEventListener("click", checkUpdateFromSettings);
+els.settingsInstallUpdate.addEventListener("click", installUpdate);
 els.settingsOpenUpdate.addEventListener("click", openUpdate);
 
-els.updateBtn.addEventListener("click", openUpdate);
+// The top-bar button opens Settings (where the in-app installer lives)
+// instead of sending the user to the browser.
+els.updateBtn.addEventListener("click", openSettings);
 
 (async function init() {
   try {
@@ -1462,6 +1487,17 @@ els.updateBtn.addEventListener("click", openUpdate);
 
     await loadHistory();
     applyView();
+
+    await listen("update-download-progress", (event) => {
+      const progress = event.payload || {};
+      if (progress.total > 0) {
+        setUpdateStatus(
+          `Downloading update… ${formatBytes(progress.received)} of ${formatBytes(progress.total)}`,
+        );
+      } else {
+        setUpdateStatus("Downloading update…");
+      }
+    });
 
     await listen("job-update", (event) => {
       const job = event.payload;

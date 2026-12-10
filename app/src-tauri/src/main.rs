@@ -3285,6 +3285,21 @@ struct UpdateCheck {
     latest: Option<String>,
     url: Option<String>,
     notes: Option<String>,
+    /// Direct-download URL of the standalone exe asset, when the release
+    /// carries one. The in-app installer uses this (from the GitHub API
+    /// response, never from the frontend) to update without a browser.
+    asset_url: Option<String>,
+    asset_name: Option<String>,
+    asset_size: Option<u64>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct GithubAsset {
+    name: String,
+    #[serde(default)]
+    browser_download_url: String,
+    #[serde(default)]
+    size: u64,
 }
 
 #[derive(Deserialize)]
@@ -3293,6 +3308,17 @@ struct GithubRelease {
     html_url: String,
     #[serde(default)]
     body: Option<String>,
+    #[serde(default)]
+    assets: Vec<GithubAsset>,
+}
+
+/// The asset the in-app installer can swap in place: the raw standalone exe.
+/// Zips are left to the browser download path.
+fn pick_update_asset(assets: &[GithubAsset]) -> Option<&GithubAsset> {
+    assets
+        .iter()
+        .find(|asset| asset.name.eq_ignore_ascii_case("download-manager.exe"))
+        .filter(|asset| !asset.browser_download_url.is_empty())
 }
 
 fn version_parts(value: &str) -> Vec<u64> {
@@ -3323,6 +3349,63 @@ fn version_is_newer(latest: &str, current: &str) -> bool {
     false
 }
 
+async fn fetch_latest_release() -> Option<GithubRelease> {
+    let current = env!("CARGO_PKG_VERSION");
+    let client = reqwest::Client::builder()
+        .user_agent(format!("DownloadManager/{current}"))
+        .timeout(Duration::from_secs(15))
+        .build()
+        .ok()?;
+    let endpoint = format!("https://api.github.com/repos/{RELEASES_REPO}/releases/latest");
+    if let Ok(response) = client.get(endpoint).send().await {
+        if response.status().is_success() {
+            if let Ok(release) = response.json::<GithubRelease>().await {
+                return Some(release);
+            }
+        }
+    }
+
+    // Fallback when the API is rate-limited (unauthenticated limits are
+    // per-IP and shared connections exhaust them quickly): the web
+    // `/releases/latest` URL redirects to the tag page, and the exe asset
+    // URL follows a fixed pattern. A HEAD on the asset yields its size.
+    let page = client
+        .head(format!(
+            "https://github.com/{RELEASES_REPO}/releases/latest"
+        ))
+        .send()
+        .await
+        .ok()?;
+    if !page.status().is_success() {
+        return None;
+    }
+    let page_url = page.url().clone();
+    let tag = page_url
+        .path_segments()
+        .and_then(|mut segments| segments.next_back())
+        .filter(|segment| !segment.is_empty() && *segment != "latest")?
+        .to_string();
+    let asset_url =
+        format!("https://github.com/{RELEASES_REPO}/releases/download/{tag}/download-manager.exe");
+    let size = client
+        .head(&asset_url)
+        .send()
+        .await
+        .ok()
+        .and_then(|response| response.content_length())
+        .unwrap_or(0);
+    Some(GithubRelease {
+        tag_name: tag,
+        html_url: page_url.to_string(),
+        body: None,
+        assets: vec![GithubAsset {
+            name: "download-manager.exe".to_string(),
+            browser_download_url: asset_url,
+            size,
+        }],
+    })
+}
+
 /// Ask GitHub for the newest published release. Failures are reported as "no
 /// update" so a flaky connection never blocks the app or shows a scary dialog.
 #[tauri::command]
@@ -3334,29 +3417,226 @@ async fn check_for_update() -> UpdateCheck {
         latest: None,
         url: None,
         notes: None,
+        asset_url: None,
+        asset_name: None,
+        asset_size: None,
     };
-    let Ok(client) = reqwest::Client::builder()
-        .user_agent(format!("DownloadManager/{current}"))
-        .timeout(Duration::from_secs(15))
-        .build()
-    else {
-        return result;
-    };
-    let endpoint = format!("https://api.github.com/repos/{RELEASES_REPO}/releases/latest");
-    let Ok(response) = client.get(endpoint).send().await else {
-        return result;
-    };
-    if !response.status().is_success() {
-        return result;
-    }
-    let Ok(release) = response.json::<GithubRelease>().await else {
+    let Some(release) = fetch_latest_release().await else {
         return result;
     };
     result.available = version_is_newer(&release.tag_name, &current);
+    if let Some(asset) = pick_update_asset(&release.assets) {
+        result.asset_url = Some(asset.browser_download_url.clone());
+        result.asset_name = Some(asset.name.clone());
+        result.asset_size = Some(asset.size);
+    }
     result.latest = Some(release.tag_name);
     result.url = Some(release.html_url);
     result.notes = release.body.filter(|body| !body.trim().is_empty());
     result
+}
+
+#[derive(Clone, Serialize)]
+struct UpdateProgress {
+    received: u64,
+    total: u64,
+}
+
+fn ps_quote(value: &Path) -> String {
+    format!("'{}'", value.display().to_string().replace('\'', "''"))
+}
+
+/// PowerShell helper run after the app exits: wait for the old process,
+/// replace the exe with the downloaded one, relaunch, and clean up. Windows
+/// cannot overwrite a running executable, hence the indirection. The script
+/// logs its result next to itself for diagnosis.
+fn build_apply_update_script(
+    target: &Path,
+    source: &Path,
+    pid: u32,
+    relaunch_tray: bool,
+    log: &Path,
+) -> String {
+    // Passing an empty -ArgumentList array is a parameter-validation error
+    // in Windows PowerShell, so only pass the argument in tray mode; the
+    // relaunch is guarded so cleanup always runs.
+    let start_line = if relaunch_tray {
+        "try { Start-Process -FilePath $target -ArgumentList '--tray' -WorkingDirectory (Split-Path $target) } catch {}\n"
+    } else {
+        "try { Start-Process -FilePath $target -WorkingDirectory (Split-Path $target) } catch {}\n"
+    };
+    format!(
+        "$ErrorActionPreference = 'Stop'\n\
+         $target = {target}\n\
+         $source = {source}\n\
+         $log = {log}\n\
+         try {{\n\
+         \x20 while (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ Start-Sleep -Milliseconds 250 }}\n\
+         \x20 Start-Sleep -Milliseconds 300\n\
+         \x20 Copy-Item -LiteralPath $source -Destination $target -Force\n\
+         \x20 \"OK\" | Out-File -Append $log\n\
+         }} catch {{\n\
+         \x20 \"FAILED: $_\" | Out-File -Append $log\n\
+         }}\n\
+         try {{ Remove-Item -LiteralPath $source -Force -ErrorAction SilentlyContinue }} catch {{}}\n\
+         {start_line}\
+         Start-Sleep -Seconds 2\n\
+         try {{ Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue }} catch {{}}\n",
+        target = ps_quote(target),
+        source = ps_quote(source),
+        log = ps_quote(log),
+    )
+}
+
+/// Download the newest release's standalone exe and replace the running app.
+///
+/// The asset URL and version always come from the GitHub API response inside
+/// this command — the frontend never supplies a URL to download or a path to
+/// overwrite. On success the app exits and a helper script swaps the exe and
+/// relaunches it, so the invoke promise normally never resolves.
+#[tauri::command]
+async fn download_and_install_update(app: AppHandle) -> Result<(), String> {
+    #[cfg(not(windows))]
+    {
+        let _ = &app;
+        return Err("In-app updates are only supported on Windows".into());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let current = env!("CARGO_PKG_VERSION").to_string();
+        let release = fetch_latest_release()
+            .await
+            .ok_or_else(|| "Could not reach GitHub to check for updates".to_string())?;
+        if !version_is_newer(&release.tag_name, &current) {
+            return Err(format!("You already have the latest version ({current})"));
+        }
+        let latest = release.tag_name.clone();
+        let asset = pick_update_asset(&release.assets)
+            .ok_or_else(|| {
+                "This release has no directly installable exe; use the release page instead"
+                    .to_string()
+            })?
+            .clone();
+        if !asset.browser_download_url.starts_with(&format!(
+            "https://github.com/{RELEASES_REPO}/releases/download/"
+        )) {
+            return Err("Unexpected update download location; refusing to install".into());
+        }
+
+        let updates_dir = app
+            .path()
+            .app_data_dir()
+            .map_err(|e| format!("Cannot resolve the app data folder: {e}"))?
+            .join("updates");
+        tokio::fs::create_dir_all(&updates_dir)
+            .await
+            .map_err(|e| format!("Cannot create {}: {e}", updates_dir.display()))?;
+        let staged = updates_dir.join("download-manager.exe.new");
+        let _ = tokio::fs::remove_file(&staged).await;
+
+        let client = reqwest::Client::builder()
+            .user_agent(format!("DownloadManager/{current}"))
+            .build()
+            .map_err(|e| e.to_string())?;
+        let mut response = client
+            .get(&asset.browser_download_url)
+            .send()
+            .await
+            .map_err(|e| format!("Could not download the update: {e}"))?;
+        if !response.status().is_success() {
+            return Err(format!(
+                "Could not download the update (HTTP {})",
+                response.status()
+            ));
+        }
+        let mut file = tokio::fs::File::create(&staged)
+            .await
+            .map_err(|e| format!("Cannot create {}: {e}", staged.display()))?;
+        let mut received: u64 = 0;
+        let mut last_emit: u64 = 0;
+        loop {
+            let chunk = match tokio::time::timeout(Duration::from_secs(45), response.chunk()).await
+            {
+                Ok(Ok(chunk)) => chunk,
+                Ok(Err(error)) => {
+                    let _ = tokio::fs::remove_file(&staged).await;
+                    return Err(format!("Could not download the update: {error}"));
+                }
+                Err(_) => {
+                    let _ = tokio::fs::remove_file(&staged).await;
+                    return Err(
+                        "The update download stalled. Check your connection and try again.".into(),
+                    );
+                }
+            };
+            let Some(chunk) = chunk else { break };
+            file.write_all(&chunk)
+                .await
+                .map_err(|e| format!("Cannot write {}: {e}", staged.display()))?;
+            received = received.saturating_add(chunk.len() as u64);
+            if received - last_emit >= 512 * 1024 {
+                last_emit = received;
+                let _ = app.emit(
+                    "update-download-progress",
+                    UpdateProgress {
+                        received,
+                        total: asset.size,
+                    },
+                );
+            }
+        }
+        file.flush()
+            .await
+            .map_err(|e| format!("Cannot finish {}: {e}", staged.display()))?;
+        drop(file);
+
+        if received < 10_000_000 || (asset.size > 0 && received != asset.size) {
+            let _ = tokio::fs::remove_file(&staged).await;
+            return Err("The update download was incomplete; nothing was installed".into());
+        }
+        let _ = app.emit(
+            "update-download-progress",
+            UpdateProgress {
+                received,
+                total: asset.size.max(received),
+            },
+        );
+
+        let target = std::env::current_exe()
+            .map_err(|e| format!("Cannot locate the app executable: {e}"))?;
+        let script_path = updates_dir.join("apply-update.ps1");
+        let script = build_apply_update_script(
+            &target,
+            &staged,
+            std::process::id(),
+            launched_hidden(),
+            &updates_dir.join("update.log"),
+        );
+        tokio::fs::write(&script_path, script)
+            .await
+            .map_err(|e| format!("Cannot write {}: {e}", script_path.display()))?;
+
+        let mut cmd = std::process::Command::new("powershell");
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-File",
+        ])
+        .arg(&script_path);
+        cmd.spawn()
+            .map_err(|e| format!("Could not start the update helper: {e}"))?;
+
+        eprintln!("update: installing {latest}; restarting");
+        app.exit(0);
+        Ok(())
+    }
 }
 
 #[tauri::command]
@@ -5979,6 +6259,7 @@ fn main() {
             reveal_path,
             get_history,
             check_for_update,
+            download_and_install_update,
             open_external_url,
             remove_history,
             clear_history,
@@ -6041,6 +6322,132 @@ mod tests {
         assert!(!version_is_newer("v0.1.0", "0.1.0"));
         assert!(!version_is_newer("0.1.0-beta.1", "0.1.0"));
         assert!(!version_is_newer("v0.0.9", "0.1.0"));
+    }
+
+    #[test]
+    fn picks_the_raw_exe_asset_for_in_app_updates() {
+        fn asset(name: &str, url: &str) -> GithubAsset {
+            GithubAsset {
+                name: name.to_string(),
+                browser_download_url: url.to_string(),
+                size: 86_000_000,
+            }
+        }
+        let assets = vec![
+            asset(
+                "download-manager-windows-x64.zip",
+                "https://github.com/soleki/download-manager/releases/download/v9/download-manager-windows-x64.zip",
+            ),
+            asset(
+                "download-manager.exe",
+                "https://github.com/soleki/download-manager/releases/download/v9/download-manager.exe",
+            ),
+        ];
+        let picked = pick_update_asset(&assets).expect("raw exe asset");
+        assert_eq!(picked.name, "download-manager.exe");
+        // Zips alone cannot be swapped in place.
+        assert!(pick_update_asset(&assets[..1]).is_none());
+        assert!(pick_update_asset(&[]).is_none());
+    }
+
+    #[test]
+    fn apply_update_script_waits_replaces_and_relaunches() {
+        let target = Path::new(r"C:\Apps\download-manager.exe");
+        let source = Path::new(r"C:\Data\updates\download-manager.exe.new");
+        let log = Path::new(r"C:\Data\updates\update.log");
+
+        let script = build_apply_update_script(target, source, 4242, true, log);
+        assert!(script.contains("Get-Process -Id 4242"));
+        assert!(script.contains(r"'C:\Apps\download-manager.exe'"));
+        assert!(script.contains(r"'C:\Data\updates\download-manager.exe.new'"));
+        assert!(script.contains("Copy-Item -LiteralPath $source -Destination $target -Force"));
+        assert!(script.contains("'--tray'"));
+        assert!(script.contains("Start-Process -FilePath $target"));
+
+        let script = build_apply_update_script(target, source, 4242, false, log);
+        assert!(!script.contains("'--tray'"));
+    }
+
+    /// Exercises the generated helper end to end: it must wait for the old
+    /// process, replace the target exe, relaunch it, and delete itself.
+    #[cfg(windows)]
+    #[test]
+    fn apply_update_script_swaps_the_exe() {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let dir = std::env::temp_dir().join(format!("dm-update-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let target = dir.join("download-manager.exe");
+        let source = dir.join("download-manager.exe.new");
+        let log = dir.join("update.log");
+        let script_path = dir.join("apply-update.ps1");
+        let system32 = Path::new(r"C:\Windows\System32");
+        std::fs::copy(system32.join("hostname.exe"), &target).expect("target copy");
+        std::fs::copy(system32.join("ping.exe"), &source).expect("source copy");
+        let old_size = std::fs::metadata(&target).expect("target size").len();
+        let new_size = std::fs::metadata(&source).expect("source size").len();
+        assert_ne!(old_size, new_size);
+
+        // A stand-in for the running app: exits after a few seconds.
+        let mut sleeper_cmd = std::process::Command::new("ping");
+        sleeper_cmd.creation_flags(CREATE_NO_WINDOW);
+        sleeper_cmd.args(["-n", "4", "127.0.0.1"]);
+        sleeper_cmd.stdout(std::process::Stdio::null());
+        sleeper_cmd.stderr(std::process::Stdio::null());
+        let mut sleeper = sleeper_cmd.spawn().expect("sleeper");
+        let pid = sleeper.id();
+
+        let script = build_apply_update_script(&target, &source, pid, false, &log);
+        std::fs::write(&script_path, script).expect("write script");
+        let mut helper = std::process::Command::new("powershell");
+        helper.creation_flags(CREATE_NO_WINDOW);
+        helper.args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-File",
+        ]);
+        helper.arg(&script_path);
+        let helper_err = std::fs::File::create(dir.join("helper.err")).expect("helper err file");
+        helper.stdout(std::process::Stdio::null());
+        helper.stderr(std::process::Stdio::from(helper_err));
+        let mut helper_child = helper.spawn().expect("helper");
+
+        let _ = sleeper.wait();
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let swapped = loop {
+            let size = std::fs::metadata(&target)
+                .map(|meta| meta.len())
+                .unwrap_or(0);
+            if size == new_size && !script_path.exists() {
+                break true;
+            }
+            if std::time::Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        };
+        let _ = helper_child.wait();
+        drop(helper_child);
+        // PowerShell's Out-File writes UTF-16LE (with BOM), which
+        // read_to_string would reject as invalid UTF-8; decode manually.
+        let raw_log = std::fs::read(&log).unwrap_or_default();
+        let units: Vec<u16> = raw_log
+            .chunks_exact(2)
+            .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+            .collect();
+        let log_text = String::from_utf16_lossy(&units);
+        let err_text = std::fs::read_to_string(dir.join("helper.err")).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            swapped,
+            "exe was not swapped or script not cleaned up; log: {log_text} stderr: {err_text}"
+        );
+        assert!(log_text.contains("OK"), "helper log missing OK: {log_text}");
     }
 
     #[test]

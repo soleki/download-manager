@@ -70,11 +70,14 @@ shows whether the local bridge on port `6801` is reachable.
 Once installed, the app checks the latest GitHub release on launch and every six
 hours. **Nothing is shown when you are up to date.** When a newer tag exists, an
 **Update vX.Y.Z** button appears in the top bar next to **Browse**; clicking it
-opens that release page so you can download the new portable build and
-extensions. You can also open **Settings → Updates** at any time to see your
-current version and run **Check for updates** manually.
+opens **Settings → Updates**, where **Download & install update** fetches the
+new exe from the release, swaps it in place, and restarts the app — no browser
+trip needed. (A **Release page** button remains as a fallback.) You can also
+open **Settings → Updates** at any time to see your current version and run
+**Check for updates** manually.
 
-Update checks are read-only and never download or run anything by themselves.
+Update checks are read-only; nothing is downloaded until you click
+**Download & install update**.
 
 ## Settings
 
@@ -85,8 +88,9 @@ Open **Settings** (the gear next to **Browse**) to change:
 - **Start with Windows** — adds or removes the per-user startup entry. When it is
   on, Windows launches the app minimized in the notification area instead of
   showing the window.
-- **Updates** — current version, **Check for updates**, and the release-page
-  button when a newer version exists.
+- **Updates** — current version, **Check for updates**, in-app
+  **Download & install update** when a newer version exists, and a
+  release-page fallback button.
 
 The app now keeps a tray icon while it is running. Closing the main window hides
 it to the tray; use the tray icon to reopen it, or choose **Quit** from the tray
