@@ -235,6 +235,9 @@ struct PendingDownload {
     eta_secs: Option<f64>,
     path: Option<String>,
     error: Option<String>,
+    /// Non-fatal note for the picker (for example "audio only" when ffmpeg
+    /// is unavailable).
+    warning: Option<String>,
     allow_duplicate: bool,
     prepared: bool,
 }
@@ -261,6 +264,8 @@ struct PendingView {
     eta_secs: Option<f64>,
     path: Option<String>,
     error: Option<String>,
+    /// Non-fatal note shown by the picker alongside the quality list.
+    warning: Option<String>,
     /// A file with this name is already in the destination folder.
     target_exists: bool,
     /// The name the engine will actually write when the user allows an
@@ -1051,33 +1056,12 @@ async fn ensure_yt_dlp(app: &AppHandle) -> Result<PathBuf, String> {
         "yt-dlp_linux"
     };
     let url = format!("https://github.com/yt-dlp/yt-dlp/releases/latest/download/{asset}");
-    let client = reqwest::Client::builder()
-        .user_agent(USER_AGENT)
-        .build()
-        .map_err(|e| e.to_string())?;
-    let response = client
-        .get(&url)
-        .send()
-        .await
-        .map_err(|e| format!("Could not download yt-dlp: {e}"))?;
-    if !response.status().is_success() {
-        return Err(format!(
-            "Could not download yt-dlp (HTTP {})",
-            response.status()
-        ));
-    }
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|e| format!("Could not read the yt-dlp download: {e}"))?;
-    if bytes.len() < 1_000_000 {
+    let part = dir.join(format!("{exe_name}.part"));
+    download_to_file(&url, &part).await?;
+    if std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0) < 1_000_000 {
+        let _ = tokio::fs::remove_file(&part).await;
         return Err("The yt-dlp download was unexpectedly small".into());
     }
-
-    let part = dir.join(format!("{exe_name}.part"));
-    tokio::fs::write(&part, &bytes)
-        .await
-        .map_err(|e| format!("Cannot write {}: {e}", part.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1090,7 +1074,56 @@ async fn ensure_yt_dlp(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(dest)
 }
 
-async fn ffmpeg_available(app: &AppHandle) -> bool {
+/// Stream a URL to `dest`, failing when the connection stalls instead of
+/// hanging forever. Slow-but-progressing transfers are allowed to finish:
+/// only a chunk that takes longer than the idle limit aborts the download.
+/// Streaming to disk (rather than buffering in memory) also keeps large
+/// bootstrap downloads such as ffmpeg out of RAM.
+async fn download_to_file(url: &str, dest: &Path) -> Result<(), String> {
+    let client = reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .build()
+        .map_err(|e| e.to_string())?;
+    let mut response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("Could not download {url}: {e}"))?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "Could not download {url} (HTTP {})",
+            response.status()
+        ));
+    }
+    let mut file = tokio::fs::File::create(dest)
+        .await
+        .map_err(|e| format!("Cannot create {}: {e}", dest.display()))?;
+    loop {
+        let chunk = match tokio::time::timeout(Duration::from_secs(45), response.chunk()).await {
+            Ok(Ok(chunk)) => chunk,
+            Ok(Err(error)) => return Err(format!("Could not download {url}: {error}")),
+            Err(_) => {
+                return Err(format!(
+                    "The download from {url} stalled. Check your connection and try again."
+                ))
+            }
+        };
+        let Some(chunk) = chunk else { break };
+        file.write_all(&chunk)
+            .await
+            .map_err(|e| format!("Cannot write {}: {e}", dest.display()))?;
+    }
+    file.flush()
+        .await
+        .map_err(|e| format!("Cannot finish {}: {e}", dest.display()))?;
+    Ok(())
+}
+
+fn ffmpeg_candidates(app: &AppHandle) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(value) = std::env::var_os("DM_FFMPEG") {
+        candidates.push(PathBuf::from(value));
+    }
     let exe_name = if cfg!(windows) {
         "ffmpeg.exe"
     } else {
@@ -1098,21 +1131,139 @@ async fn ffmpeg_available(app: &AppHandle) -> bool {
     };
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            if dir.join(exe_name).is_file() {
-                return true;
+            candidates.push(dir.join(exe_name));
+            candidates.push(dir.join("resources").join(exe_name));
+        }
+    }
+    if let Ok(dir) = app.path().app_data_dir() {
+        candidates.push(dir.join("bin").join(exe_name));
+    }
+    candidates
+}
+
+/// Locate ffmpeg: bundled or previously downloaded copies first, then PATH.
+/// The PATH case returns the bare name, which yt-dlp can resolve itself.
+async fn ffmpeg_exe(app: &AppHandle) -> Option<PathBuf> {
+    for path in ffmpeg_candidates(app) {
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    let mut cmd = TokioCommand::new("ffmpeg");
+    hide_console(&mut cmd);
+    let ok = tokio::time::timeout(
+        Duration::from_secs(10),
+        cmd.arg("-version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status(),
+    )
+    .await
+    .map(|result| result.map(|status| status.success()).unwrap_or(false))
+    .unwrap_or(false);
+    if ok {
+        Some(PathBuf::from("ffmpeg"))
+    } else {
+        None
+    }
+}
+
+fn find_file_named(dir: &Path, name: &str) -> Option<PathBuf> {
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&current) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.file_name().and_then(|n| n.to_str()) == Some(name) {
+                return Some(path);
             }
         }
     }
-    let _ = app;
-    let mut cmd = TokioCommand::new("ffmpeg");
-    hide_console(&mut cmd);
-    cmd.arg("-version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
+    None
+}
+
+/// Download a static ffmpeg build into the app data `bin` folder. Used when
+/// no ffmpeg is bundled with the app or found on PATH; without ffmpeg,
+/// YouTube's separate video/audio streams cannot be merged, so the quality
+/// picker would only offer the audio track.
+#[cfg(windows)]
+async fn download_ffmpeg(app: &AppHandle) -> Result<PathBuf, String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("Cannot resolve the app data folder: {e}"))?
+        .join("bin");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
+    let dest = dir.join("ffmpeg.exe");
+    let zip = dir.join("ffmpeg-essentials.zip.part");
+    download_to_file(
+        "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
+        &zip,
+    )
+    .await?;
+    if std::fs::metadata(&zip).map(|m| m.len()).unwrap_or(0) < 10_000_000 {
+        let _ = tokio::fs::remove_file(&zip).await;
+        return Err("The ffmpeg download was unexpectedly small".into());
+    }
+
+    let extract_dir = dir.join("ffmpeg-extract");
+    let _ = tokio::fs::remove_dir_all(&extract_dir).await;
+    tokio::fs::create_dir_all(&extract_dir)
         .await
-        .map(|status| status.success())
-        .unwrap_or(false)
+        .map_err(|e| format!("Cannot create {}: {e}", extract_dir.display()))?;
+    // `tar` ships with Windows 10+ and understands zip archives.
+    let mut cmd = std::process::Command::new("tar");
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.args(["-xf"]).arg(&zip).arg("-C").arg(&extract_dir);
+    let status = cmd
+        .status()
+        .map_err(|e| format!("Could not unpack the ffmpeg download: {e}"))?;
+    let found = if status.success() {
+        find_file_named(&extract_dir, "ffmpeg.exe")
+    } else {
+        None
+    };
+    let Some(found) = found else {
+        let _ = tokio::fs::remove_file(&zip).await;
+        let _ = tokio::fs::remove_dir_all(&extract_dir).await;
+        return Err("ffmpeg.exe was missing from the ffmpeg download".into());
+    };
+    std::fs::copy(&found, &dest).map_err(|e| format!("Cannot install {}: {e}", dest.display()))?;
+    let _ = tokio::fs::remove_file(&zip).await;
+    let _ = tokio::fs::remove_dir_all(&extract_dir).await;
+    Ok(dest)
+}
+
+/// Find ffmpeg or download a static build. Best effort: returns `None` when
+/// no usable ffmpeg exists, so callers fall back to audio-only results (with
+/// a warning) instead of failing outright.
+async fn ensure_ffmpeg(app: &AppHandle) -> Option<PathBuf> {
+    if let Some(path) = ffmpeg_exe(app).await {
+        return Some(path);
+    }
+    #[cfg(windows)]
+    match download_ffmpeg(app).await {
+        Ok(path) => return Some(path),
+        Err(error) => eprintln!("ffmpeg: {error}"),
+    }
+    None
+}
+
+/// Point yt-dlp at an explicit ffmpeg binary when we found one outside PATH.
+/// A bare `ffmpeg` means "on PATH", which yt-dlp searches on its own.
+fn add_ffmpeg_location(cmd: &mut TokioCommand, ffmpeg: Option<&Path>) {
+    if let Some(path) = ffmpeg {
+        if path.as_os_str() != "ffmpeg" {
+            cmd.arg("--ffmpeg-location").arg(path);
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1195,6 +1346,9 @@ struct VideoInfoView {
     duration: Option<f64>,
     thumbnail: Option<String>,
     formats: Vec<VideoFormatOption>,
+    /// Set when no video option can be offered (ffmpeg unavailable), so the
+    /// picker can explain why only audio is listed.
+    warning: Option<String>,
 }
 
 fn format_size(format: &YtDlpMediaFormat) -> Option<u64> {
@@ -1408,13 +1562,38 @@ fn build_video_formats(info: &YtDlpInfo, ffmpeg: bool) -> Vec<VideoFormatOption>
     options
 }
 
+/// Explain an audio-only picker result: the page has video streams, but
+/// every one is a separate track that needs ffmpeg to merge with audio.
+fn missing_video_warning(info: &YtDlpInfo, formats: &[VideoFormatOption]) -> Option<String> {
+    let has_video_option = formats.iter().any(|format| !format.audio_only);
+    let has_video_stream = info.formats.iter().any(|format| {
+        format.height.map(|height| height > 0).unwrap_or(false)
+            && format
+                .vcodec
+                .as_deref()
+                .map(|codec| codec != "none")
+                .unwrap_or(false)
+    });
+    if !has_video_option && has_video_stream {
+        Some(
+            "Only audio is available: ffmpeg, which is needed to combine the separate \
+             video and audio streams, could not be found or downloaded."
+                .to_string(),
+        )
+    } else {
+        None
+    }
+}
+
 async fn resolve_video_info(app: &AppHandle, url: &str) -> Result<VideoInfoView, String> {
     let binary = ensure_yt_dlp(app)
         .await
         .map_err(|e| format!("Could not prepare the video downloader: {e}"))?;
-    let ffmpeg = ffmpeg_available(app).await;
+    let ffmpeg_path = ensure_ffmpeg(app).await;
+    let ffmpeg = ffmpeg_path.is_some();
     let mut cmd = TokioCommand::new(&binary);
     hide_console(&mut cmd);
+    add_ffmpeg_location(&mut cmd, ffmpeg_path.as_deref());
     cmd.args(["--no-warnings", "--no-playlist", "--no-color", "-J", url]);
     let output = tokio::time::timeout(Duration::from_secs(120), cmd.output())
         .await
@@ -1426,6 +1605,7 @@ async fn resolve_video_info(app: &AppHandle, url: &str) -> Result<VideoInfoView,
     let info: YtDlpInfo = serde_json::from_slice(&output.stdout)
         .map_err(|e| format!("Unexpected yt-dlp output: {e}"))?;
     let formats = build_video_formats(&info, ffmpeg);
+    let warning = missing_video_warning(&info, &formats);
     let size = formats
         .iter()
         .filter(|format| !format.audio_only)
@@ -1441,6 +1621,7 @@ async fn resolve_video_info(app: &AppHandle, url: &str) -> Result<VideoInfoView,
         duration: info.duration,
         thumbnail: info.thumbnail,
         formats,
+        warning,
     })
 }
 
@@ -1472,9 +1653,15 @@ fn yt_dlp_selector(ffmpeg: bool) -> &'static str {
     }
 }
 
-async fn yt_dlp_info(binary: &Path, url: &str, selector: &str) -> Result<YtDlpInfo, String> {
+async fn yt_dlp_info(
+    binary: &Path,
+    url: &str,
+    selector: &str,
+    ffmpeg: Option<&Path>,
+) -> Result<YtDlpInfo, String> {
     let mut cmd = TokioCommand::new(binary);
     hide_console(&mut cmd);
+    add_ffmpeg_location(&mut cmd, ffmpeg);
     cmd.args([
         "--no-warnings",
         "--no-playlist",
@@ -1629,7 +1816,8 @@ async fn spawn_yt_dlp(
     let binary = ensure_yt_dlp(&app)
         .await
         .map_err(|e| format!("Could not prepare the video downloader: {e}"))?;
-    let ffmpeg = ffmpeg_available(&app).await;
+    let ffmpeg_path = ensure_ffmpeg(&app).await;
+    let ffmpeg = ffmpeg_path.is_some();
     let selector = if audio_only && !ffmpeg {
         "ba[ext=m4a]/ba/b".to_string()
     } else {
@@ -1673,7 +1861,7 @@ async fn spawn_yt_dlp(
     let info = if known_marker.is_some() {
         None
     } else {
-        match yt_dlp_info(&binary, &url, &selector).await {
+        match yt_dlp_info(&binary, &url, &selector, ffmpeg_path.as_deref()).await {
             Ok(info) => Some(info),
             Err(error) => {
                 // Metadata can fail on sites that only resolve during the
@@ -1734,6 +1922,7 @@ async fn spawn_yt_dlp(
 
     let mut cmd = TokioCommand::new(&binary);
     hide_console(&mut cmd);
+    add_ffmpeg_location(&mut cmd, ffmpeg_path.as_deref());
     cmd.arg("--no-warnings")
         .arg("--no-playlist")
         .arg("--no-color")
@@ -3864,6 +4053,7 @@ fn pending_view(app: &AppHandle) -> Option<PendingView> {
         eta_secs: first.eta_secs,
         path: first.path.clone(),
         error: first.error.clone(),
+        warning: first.warning.clone(),
         target_exists,
         unique_name,
     })
@@ -3984,6 +4174,7 @@ async fn enqueue_pending(
             eta_secs: None,
             path: None,
             error: None,
+            warning: None,
             allow_duplicate: false,
             prepared: false,
         });
@@ -4049,6 +4240,7 @@ async fn prepare_pending(app: AppHandle, id: String) {
                     pending.filename = Some(name);
                     pending.size = size;
                     pending.formats = info.formats;
+                    pending.warning = info.warning;
                     pending.state = if has_target {
                         "duplicate".to_string()
                     } else {
@@ -5799,6 +5991,64 @@ mod tests {
             parse_yt_dlp_total_size("[download] Destination: clip.mp4"),
             None
         );
+    }
+
+    #[test]
+    fn separate_streams_need_ffmpeg_for_video_options() {
+        fn media(
+            id: &str,
+            ext: &str,
+            height: Option<u32>,
+            vcodec: &str,
+            acodec: &str,
+            filesize: u64,
+        ) -> YtDlpMediaFormat {
+            YtDlpMediaFormat {
+                format_id: Some(id.to_string()),
+                ext: Some(ext.to_string()),
+                height,
+                vcodec: Some(vcodec.to_string()),
+                acodec: Some(acodec.to_string()),
+                filesize: Some(filesize),
+                filesize_approx: None,
+                tbr: Some(1000.0),
+                protocol: Some("https".to_string()),
+            }
+        }
+        fn sample_info() -> YtDlpInfo {
+            YtDlpInfo {
+                id: Some("abc123".to_string()),
+                title: Some("Sample".to_string()),
+                duration: Some(20.0),
+                thumbnail: None,
+                filesize: None,
+                filesize_approx: None,
+                requested_formats: None,
+                requested_downloads: None,
+                formats: vec![
+                    media("137", "mp4", Some(1080), "avc1.640028", "none", 5_000_000),
+                    media("140", "m4a", None, "none", "mp4a.40.2", 300_000),
+                ],
+            }
+        }
+
+        // Without ffmpeg every YouTube video stream is a separate track, so
+        // only the audio row remains — and the picker must say why.
+        let info = sample_info();
+        let formats = build_video_formats(&info, false);
+        assert_eq!(formats.len(), 1);
+        assert!(formats[0].audio_only);
+        assert!(missing_video_warning(&info, &formats).is_some());
+
+        // With ffmpeg the video and audio merge into one MP4 option.
+        let info = sample_info();
+        let formats = build_video_formats(&info, true);
+        assert_eq!(formats.len(), 2);
+        assert!(!formats[0].audio_only);
+        assert_eq!(formats[0].id, "137+140");
+        assert_eq!(formats[0].size, Some(5_300_000));
+        assert!(formats[1].audio_only);
+        assert!(missing_video_warning(&info, &formats).is_none());
     }
 
     #[test]

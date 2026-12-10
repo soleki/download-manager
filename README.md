@@ -43,7 +43,9 @@ Download the newest files from
 [**github.com/soleki/download-manager/releases**](https://github.com/soleki/download-manager/releases):
 
 - **Windows (portable):** `download-manager-windows-x64.zip` — unzip anywhere
-  and run `download-manager.exe`. The zip also contains `tdln.exe` for Telegram.
+  and run `download-manager.exe`. The zip also contains `tdln.exe` for Telegram
+  and `yt-dlp.exe` + `ffmpeg.exe` for YouTube/video downloads — keep them next
+  to the executable.
 - **Chromium extension (Chrome, Edge, Brave, Opera, Vivaldi, Arc):**
   1. Unzip `download-manager-chromium.zip`.
   2. Open `chrome://extensions`, `edge://extensions`, or `brave://extensions`.
@@ -272,15 +274,17 @@ preallocated files are measured through the `tdln` process write counters.
 
 Video links (and the download button the embedded browser/extension overlays on
 media) run through `yt-dlp`, which handles site extractors, playlists, and
-separate video/audio streams. The app looks for `yt-dlp` next to the executable,
-then in the app data `bin` folder, and downloads the platform build from the
-official GitHub releases on first use. When `ffmpeg` is available (next to the
-executable or on `PATH`) the streams are merged to MP4; without it the best
-single MP4/WebM stream is saved. Downloads use ranged chunks, which avoids
-YouTube's per-connection throttling and is several times faster than a single
-long request. Video jobs show progress, speed, and ETA, support pause/resume, and
-appear in History with source `video`. The extension's floating video button is
-off by default and can be enabled from its popup.
+separate video/audio streams. The release zip bundles `yt-dlp.exe` and
+`ffmpeg.exe` next to the executable; the app also checks the app data `bin`
+folder and `PATH`, and downloads `yt-dlp` (and a static `ffmpeg`) from the
+official sources on first use when neither is present. With `ffmpeg` the
+separate video and audio streams are merged to MP4; without it only the
+audio track can be offered, and the picker says so. Downloads use ranged
+chunks, which avoids YouTube's per-connection throttling and is several times
+faster than a single long request. Video jobs show progress, speed, and ETA,
+support pause/resume, and appear in History with source `video`. The
+extension's floating video button is off by default and can be enabled from
+its popup.
 
 Direct media URLs still use the segmented HTTP engine. Streams that return an
 HTML page (expired links, file-viewer pages, ad redirects) are rejected instead

@@ -20,6 +20,8 @@ const els = {
   quality: document.getElementById("quality"),
   duplicate: document.getElementById("duplicate"),
   duplicateText: document.getElementById("duplicate-text"),
+  warning: document.getElementById("warning"),
+  warningText: document.getElementById("warning-text"),
   progress: document.getElementById("progress"),
   progressState: document.getElementById("progress-state"),
   progressPercent: document.getElementById("progress-percent"),
@@ -135,6 +137,8 @@ function clear() {
   els.quality.innerHTML = "";
   els.qualityField.hidden = true;
   els.duplicate.hidden = true;
+  els.warning.hidden = true;
+  els.warningText.textContent = "";
   els.progress.hidden = true;
   els.done.hidden = true;
   els.size.hidden = true;
@@ -350,6 +354,14 @@ function render(item, force = false) {
     els.duplicateText.textContent = `"${target}" is already in ${item.destDir}. Continuing saves it as "${unique}".`;
   } else {
     els.duplicate.hidden = true;
+  }
+
+  if (item.warning && state !== "error") {
+    els.warning.hidden = false;
+    els.warningText.textContent = item.warning;
+  } else {
+    els.warning.hidden = true;
+    els.warningText.textContent = "";
   }
 
   if (state === "completed") {
