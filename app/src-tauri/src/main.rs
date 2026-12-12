@@ -3042,6 +3042,44 @@ fn get_settings(app: AppHandle) -> Settings {
     settings_payload(&app)
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DiskSpace {
+    free_bytes: u64,
+    total_bytes: u64,
+}
+
+/// Free/total space on the volume containing `path`, for the storage ring
+/// and health card in the UI. Returns `None` when the OS cannot tell us.
+#[tauri::command]
+fn disk_space(path: String) -> Option<DiskSpace> {
+    #[cfg(windows)]
+    {
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+        let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut free_available: u64 = 0;
+        let mut total: u64 = 0;
+        let mut free_total: u64 = 0;
+        let result = unsafe {
+            GetDiskFreeSpaceExW(
+                PCWSTR(wide.as_ptr()),
+                Some(&mut free_available),
+                Some(&mut total),
+                Some(&mut free_total),
+            )
+        };
+        if result.is_ok() && total > 0 {
+            return Some(DiskSpace {
+                free_bytes: free_available,
+                total_bytes: total,
+            });
+        }
+    }
+    None
+}
+
 /// Change the folder new downloads go to. Existing jobs keep their files where
 /// they are; the setting is persisted between launches.
 #[tauri::command]
@@ -6251,6 +6289,7 @@ fn main() {
             resume_job,
             remove_job,
             get_settings,
+            disk_space,
             set_download_dir,
             set_theme,
             set_start_with_windows,

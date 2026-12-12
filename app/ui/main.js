@@ -13,8 +13,6 @@ const els = {
   folderPath: document.getElementById("folder-path"),
   changeFolder: document.getElementById("change-folder"),
   openFolder: document.getElementById("open-folder"),
-  bridgeDot: document.getElementById("bridge-dot"),
-  bridgeLabel: document.getElementById("bridge-label"),
   updateBtn: document.getElementById("update-btn"),
   updateLabel: document.getElementById("update-label"),
   views: document.getElementById("views"),
@@ -26,6 +24,17 @@ const els = {
   countActive: document.getElementById("count-active"),
   countDone: document.getElementById("count-done"),
   totalSpeed: document.getElementById("total-speed"),
+  sideItems: [...document.querySelectorAll("[data-side-view]")],
+  sideActiveCount: document.getElementById("side-active-count"),
+  sideCompletedCount: document.getElementById("side-completed-count"),
+  sidebarTorrents: document.getElementById("sidebar-torrents"),
+  sidebarBandwidth: document.getElementById("sidebar-bandwidth"),
+  sidebarSettings: document.getElementById("sidebar-settings"),
+  storageLabel: document.getElementById("storage-label"),
+  storageRingFill: document.getElementById("storage-ring-fill"),
+  storageHealth: document.getElementById("storage-health"),
+  metrics: document.getElementById("metrics"),
+  speedSpark: document.getElementById("speed-spark"),
   browse: document.getElementById("browse"),
   settingsBtn: document.getElementById("settings"),
   settingsModal: document.getElementById("settings-modal"),
@@ -78,7 +87,6 @@ let view = "history";
 let history = [];
 let historyFilter = "all";
 let downloadDir = "";
-let bridgePort = 6801;
 let toastTimer = null;
 let updateUrl = "";
 
@@ -406,8 +414,17 @@ function updateRow(row, job) {
 function updateStats() {
   const all = [...jobs.values()];
   const active = all.filter(isActive);
+  // Completed = finished jobs not yet recorded plus everything in history,
+  // matching the unified list (avoids double-counting by path).
+  const historyPaths = new Set(history.map((entry) => entry.path));
+  const done =
+    all.filter(
+      (job) => job.state === "completed" && job.path && !historyPaths.has(job.path),
+    ).length + history.length;
   els.countActive.textContent = String(active.length);
-  els.countDone.textContent = String(all.filter((job) => job.state === "completed").length);
+  els.countDone.textContent = String(done);
+  if (els.sideActiveCount) els.sideActiveCount.textContent = `(${active.length})`;
+  if (els.sideCompletedCount) els.sideCompletedCount.textContent = `(${done})`;
 
   const speed = active.reduce((sum, job) => sum + (Number(job.speedBps) || 0), 0);
   els.totalSpeed.textContent = formatSpeed(speed) || "0 B/s";
@@ -665,6 +682,8 @@ function syncHistory() {
     setHidden(els.empty, list.length > 0);
     updateEmptyMessage();
   }
+
+  updateStats();
 }
 
 function applyView() {
@@ -686,7 +705,8 @@ function applyView() {
   // Always show category tabs
   setHidden(els.categoryTabs, false);
 
-  setHidden(els.downloadStats, isHistory);
+  // The metrics ribbon stays visible in every view.
+  setHidden(els.downloadStats, false);
   setHidden(els.historySummary, !isHistory);
   setHidden(els.clearHistory, !isHistory);
 
@@ -703,6 +723,19 @@ function applyView() {
   const visible = useUnifiedList ? visibleHistory() : [...jobs.values()].filter(matches);
   setHidden(els.empty, visible.length > 0);
   updateEmptyMessage();
+  updateSidebarActive();
+}
+
+function updateSidebarActive() {
+  for (const button of els.sideItems) {
+    button.classList.toggle("active", button.dataset.sideView === view);
+  }
+  if (els.sidebarTorrents) {
+    els.sidebarTorrents.classList.toggle(
+      "active",
+      view === "all" && historyFilter === "torrent",
+    );
+  }
 }
 
 function toast(message, kind = "bad") {
@@ -730,16 +763,78 @@ function applySettings(settings) {
     downloadDir = settings.downloadDir;
     els.folderPath.textContent = downloadDir;
     els.folderPath.title = downloadDir;
-  }
-  if (settings.bridgePort) {
-    bridgePort = Number(settings.bridgePort) || 6801;
-    els.bridgeLabel.textContent = `Bridge :${bridgePort}`;
+    refreshStorage();
   }
   applyTheme(settings.theme || "blue");
   els.startWithWindows.checked = settings.startWithWindows === true;
   if (settings.version) {
     els.settingsVersion.textContent = settings.version;
   }
+}
+
+// Ring circumference for r=18.
+const STORAGE_RING_C = 113.097;
+
+async function refreshStorage() {
+  if (!downloadDir) return;
+  try {
+    const disk = await invoke("disk_space", { path: downloadDir });
+    if (disk && disk.totalBytes > 0) {
+      const free = formatBytes(disk.freeBytes);
+      setText(els.storageLabel, `${downloadDir} • ${free} free`);
+      els.storageLabel.title = downloadDir;
+      setText(els.storageHealth, `${downloadDir} (${free} free)`);
+      els.storageHealth.title = downloadDir;
+      const fraction = Math.max(0, Math.min(1, disk.freeBytes / disk.totalBytes));
+      els.storageRingFill.style.strokeDasharray = `${(fraction * STORAGE_RING_C).toFixed(1)} ${STORAGE_RING_C.toFixed(1)}`;
+      return;
+    }
+  } catch {
+    /* fall through to the plain folder label */
+  }
+  setText(els.storageLabel, downloadDir);
+  els.storageLabel.title = downloadDir;
+  setText(els.storageHealth, downloadDir);
+  els.storageHealth.title = downloadDir;
+}
+
+// Live speed sparkline: one sample per second from the active jobs.
+const speedSamples = [];
+
+function drawSparkline() {
+  const canvas = els.speedSpark;
+  if (!canvas) return;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  const width = canvas.width;
+  const height = canvas.height;
+  ctx.clearRect(0, 0, width, height);
+  if (speedSamples.length < 2) return;
+  const max = Math.max(...speedSamples, 1);
+  const gradient = ctx.createLinearGradient(0, 0, width, 0);
+  gradient.addColorStop(0, "#8b5cf6");
+  gradient.addColorStop(1, "#22d3ee");
+  ctx.beginPath();
+  speedSamples.forEach((value, index) => {
+    const x = 2 + (index / 39) * (width - 4);
+    const y = height - 3 - (value / max) * (height - 9);
+    if (index === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  });
+  ctx.strokeStyle = gradient;
+  ctx.lineWidth = 2;
+  ctx.lineJoin = "round";
+  ctx.lineCap = "round";
+  ctx.stroke();
+}
+
+function sampleSpeed() {
+  const speed = [...jobs.values()]
+    .filter(isActive)
+    .reduce((sum, job) => sum + (Number(job.speedBps) || 0), 0);
+  speedSamples.push(speed);
+  if (speedSamples.length > 40) speedSamples.shift();
+  drawSparkline();
 }
 
 async function loadHistory() {
@@ -839,6 +934,32 @@ els.views.addEventListener("click", (event) => {
   applyView();
 });
 
+for (const button of els.sideItems) {
+  button.addEventListener("click", () => {
+    view = button.dataset.sideView;
+    applyView();
+  });
+}
+
+els.sidebarTorrents?.addEventListener("click", () => {
+  view = "all";
+  historyFilter = "torrent";
+  for (const child of els.categoryTabs.children) {
+    child.classList.toggle("active", child.dataset.category === "torrent");
+  }
+  applyView();
+});
+
+els.sidebarSettings?.addEventListener("click", openSettings);
+
+els.sidebarBandwidth?.addEventListener("click", () => {
+  els.metrics?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  els.metrics?.classList.remove("flash");
+  void els.metrics?.offsetWidth;
+  els.metrics?.classList.add("flash");
+  setTimeout(() => els.metrics?.classList.remove("flash"), 1500);
+});
+
 els.tabs.addEventListener("click", (event) => {
   const button = event.target.closest("button[data-filter]");
   if (!button) return;
@@ -861,6 +982,7 @@ els.categoryTabs.addEventListener("click", (event) => {
   } else {
     syncJobs();
   }
+  updateSidebarActive();
   setHidden(els.empty, visibleHistory().length > 0);
   updateEmptyMessage();
 });
@@ -1477,9 +1599,10 @@ els.updateBtn.addEventListener("click", openSettings);
   try {
     const settings = await invoke("get_settings");
     applySettings(settings);
-    els.bridgeDot.className = "dot ok";
     refreshUpdate();
     setInterval(refreshUpdate, 6 * 60 * 60 * 1000);
+    sampleSpeed();
+    setInterval(sampleSpeed, 1000);
 
     const initial = await invoke("list_jobs");
     for (const job of initial) jobs.set(job.id, job);
@@ -1526,7 +1649,6 @@ els.updateBtn.addEventListener("click", openSettings);
       handleTelegramLoginEvent({ event: "telegram-login-exit", payload: event.payload });
     });
   } catch (err) {
-    els.bridgeDot.className = "dot bad";
     toast(errorText(err), "bad");
   }
 })();
