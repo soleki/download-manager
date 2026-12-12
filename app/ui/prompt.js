@@ -340,7 +340,10 @@ function render(item, force = false) {
     state === "duplicate" || (state === "ready" && item.video === true);
   els.start.hidden = !showStart;
   els.start.disabled = busy || !editable;
-  els.start.textContent = state === "duplicate" ? "Download anyway" : "Start Download";
+  els.start.innerHTML =
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12" /><path d="m7 10 5 5 5-5" /><path d="M4 19h16" /></svg><span>' +
+    (state === "duplicate" ? "Download anyway" : "Start Download") +
+    "</span>";
 
   els.cancel.hidden = false;
   els.cancel.disabled = busy;

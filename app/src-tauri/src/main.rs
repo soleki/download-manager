@@ -4895,7 +4895,7 @@ fn ensure_prompt_window(app: &AppHandle) -> Result<(), String> {
         WebviewUrl::App("prompt.html".into()),
     )
     .title("Download")
-    .inner_size(604.0, 590.0)
+    .inner_size(604.0, 648.0)
     .resizable(false)
     .minimizable(false)
     .maximizable(false)
